@@ -1,0 +1,427 @@
+using System.Threading;
+using Iced.Intel;
+using RipperStudio.Core.Pe;
+
+namespace RipperStudio.Core.Ripping;
+
+/// <summary>
+/// Traces a routine by following its control flow from a start VA, stopping at
+/// returns and at user-declared endpoints, and collecting the data it touches.
+/// This is the modern equivalent of Ripper Studio's "Start trace": it disassembles
+/// only the code reachable from the start, labels every branch/call target, and
+/// surfaces data references for you to classify.
+/// </summary>
+public sealed class RipEngine
+{
+    private readonly PeFile _pe;
+    private readonly ImportTable _imports;
+
+    public RipEngine(PeFile pe, ImportTable imports)
+    {
+        _pe = pe;
+        _imports = imports;
+    }
+
+    public RipResult Trace(RipRequest request, CancellationToken token = default)
+    {
+        var endpointVas = request.Endpoints.ToDictionary(e => e.Va, e => e);
+        var warnings = new List<string>();
+
+        // VA -> decoded instruction (the ripped code set).
+        var code = new SortedDictionary<ulong, RippedInstruction>();
+        var branchTargets = new HashSet<ulong>();   // internal jump targets -> loc_
+        var calledSubs = new HashSet<ulong>();       // internal call targets -> sub_
+        var importHits = new HashSet<ulong>();        // IAT slot VAs referenced
+        var endpointHits = new HashSet<ulong>();      // endpoint VAs referenced
+        var unfollowedTargets = new HashSet<ulong>(); // internal call targets left unripped -> extern
+        var rawDataRefs = new List<(ulong From, ulong Target, bool ViaMem)>();
+
+        // One decoder for the whole trace, fed from a repositionable reader over the image,
+        // instead of allocating a Decoder + 16-byte window array per instruction. The worklist
+        // jumps around non-contiguously, so before each Decode we just point the reader at the
+        // VA's file offset and set the decoder's IP — no per-instruction allocation.
+        var reader = new PeWindowReader(_pe);
+        var decoder = Decoder.Create(_pe.Bitness, reader, DecoderOptions.None);
+
+        var worklist = new Stack<ulong>();
+        var queued = new HashSet<ulong>();
+        void Enqueue(ulong va)
+        {
+            if (queued.Add(va)) worklist.Push(va);
+        }
+        Enqueue(request.StartVa);
+
+        while (worklist.Count > 0)
+        {
+            if (token.IsCancellationRequested)
+            {
+                warnings.Add($"Rip stopped by user — partial result ({code.Count} instructions).");
+                break;
+            }
+
+            // MaxInstructions <= 0 means no cap: the trace still terminates because every VA
+            // is decoded at most once (bounded by the reachable code), it just rips it all.
+            if (request.MaxInstructions > 0 && code.Count >= request.MaxInstructions)
+            {
+                warnings.Add($"Instruction cap ({request.MaxInstructions}) reached — rip may be incomplete.");
+                break;
+            }
+
+            ulong va = worklist.Pop();
+            if (code.ContainsKey(va)) continue;
+            if (endpointVas.ContainsKey(va)) continue; // never decode inside an endpoint
+
+            if (!_pe.IsMappedVa(va) || !_pe.IsExecutableVa(va))
+            {
+                warnings.Add($"Skipped 0x{va:X}: not in an executable, file-backed section.");
+                continue;
+            }
+
+            reader.SetWindow(_pe.VaToOffset(va));
+            decoder.IP = va;
+            decoder.Decode(out var instr);
+            if (instr.IsInvalid || instr.Length == 0)
+            {
+                warnings.Add($"Could not decode instruction at 0x{va:X}; stopping that path.");
+                continue;
+            }
+
+            code[va] = new RippedInstruction(_pe, instr);
+            CollectDataRefs(instr, rawDataRefs, importHits);
+
+            // "Stop after" (inclusive boundary): include this instruction but don't follow its
+            // successors, ending the path right after it. A direct call/branch target is still
+            // recorded so the emitted call/jmp names a defined symbol (sub_/loc_ if reached
+            // some other way, else an external stub) rather than a bare address.
+            if (request.StopAfter.Contains(va))
+            {
+                RecordStopAfterTarget(instr, endpointVas, endpointHits, branchTargets, calledSubs);
+                continue;
+            }
+
+            FollowFlow(instr, request, endpointVas, endpointHits, branchTargets,
+                       calledSubs, unfollowedTargets, importHits, Enqueue);
+        }
+
+        var instructions = code.Values.ToList();
+        var symbols = BuildSymbols(request, instructions, branchTargets, calledSubs,
+                                   unfollowedTargets, importHits, endpointHits, endpointVas);
+        var dataRefs = BuildDataReferences(rawDataRefs, code, symbols);
+        var callSites = BuildCallSites(request, instructions, endpointVas);
+
+        return new RipResult
+        {
+            Request = request,
+            Instructions = instructions,
+            Symbols = symbols,
+            DataReferences = dataRefs,
+            CallSites = callSites,
+            Warnings = warnings,
+        };
+    }
+
+    /// <summary>Queue successors of <paramref name="instr"/> and note any boundary it crosses.</summary>
+    private void FollowFlow(
+        in Instruction instr, RipRequest req,
+        IReadOnlyDictionary<ulong, Endpoint> endpoints, HashSet<ulong> endpointHits,
+        HashSet<ulong> branchTargets, HashSet<ulong> calledSubs, HashSet<ulong> unfollowedTargets,
+        HashSet<ulong> importHits, Action<ulong> enqueue)
+    {
+        ulong fallThrough = instr.IP + (ulong)instr.Length;
+
+        switch (instr.FlowControl)
+        {
+            case FlowControl.Next:
+            case FlowControl.IndirectCall: // call [reg]/[import]: returns, so keep going
+                enqueue(fallThrough);
+                break;
+
+            case FlowControl.Call:
+            {
+                ulong target = instr.NearBranchTarget;
+                if (endpoints.ContainsKey(target)) endpointHits.Add(target);
+                else if (_pe.IsExecutableVa(target) && _pe.IsMappedVa(target))
+                {
+                    if (ShouldFollow(req, instr.IP)) { calledSubs.Add(target); enqueue(target); }
+                    else unfollowedTargets.Add(target); // becomes an extern sub_ stub
+                }
+                enqueue(fallThrough); // calls return
+                break;
+            }
+
+            case FlowControl.ConditionalBranch:
+            {
+                ulong target = instr.NearBranchTarget;
+                if (endpoints.ContainsKey(target)) endpointHits.Add(target);
+                else { branchTargets.Add(target); enqueue(target); }
+                enqueue(fallThrough);
+                break;
+            }
+
+            case FlowControl.UnconditionalBranch:
+            {
+                ulong target = instr.NearBranchTarget;
+                if (endpoints.ContainsKey(target)) endpointHits.Add(target);
+                else { branchTargets.Add(target); enqueue(target); }
+                break; // no fall-through
+            }
+
+            case FlowControl.IndirectBranch:
+                // jmp [reg]/[table]/[import]: can't follow statically. Note imports.
+                break;
+
+            case FlowControl.Return:
+            case FlowControl.Interrupt:
+            case FlowControl.Exception:
+                break; // path ends here
+        }
+    }
+
+    /// <summary>For a "stop after" instruction (included, but its successors are not followed),
+    /// record any direct call/branch target so the emitted call/jmp still names a defined symbol
+    /// — without enqueuing it. The symbol machinery turns it into a sub_/loc_ if it was reached
+    /// some other way, otherwise an external stub.</summary>
+    private void RecordStopAfterTarget(
+        in Instruction instr, IReadOnlyDictionary<ulong, Endpoint> endpoints,
+        HashSet<ulong> endpointHits, HashSet<ulong> branchTargets, HashSet<ulong> calledSubs)
+    {
+        if (instr.Op0Kind is not (OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64))
+            return;
+        ulong target = instr.NearBranchTarget;
+        if (endpoints.ContainsKey(target)) { endpointHits.Add(target); return; }
+        switch (instr.FlowControl)
+        {
+            case FlowControl.Call:
+                if (_pe.IsExecutableVa(target) && _pe.IsMappedVa(target)) calledSubs.Add(target);
+                break;
+            case FlowControl.ConditionalBranch:
+            case FlowControl.UnconditionalBranch:
+                branchTargets.Add(target);
+                break;
+        }
+    }
+
+    /// <summary>Find addresses an instruction references as data (memory operands / pushed offsets).</summary>
+    private void CollectDataRefs(
+        in Instruction instr,
+        List<(ulong From, ulong Target, bool ViaMem)> sink,
+        HashSet<ulong> importHits)
+    {
+        for (int i = 0; i < instr.OpCount; i++)
+        {
+            var kind = instr.GetOpKind(i);
+            if (kind == OpKind.Memory)
+            {
+                ulong addr;
+                if (instr.IsIPRelativeMemoryOperand)
+                    addr = instr.IPRelativeMemoryAddress;
+                else if (instr.MemoryBase == Register.None && instr.MemoryIndex == Register.None)
+                    addr = instr.MemoryDisplacement64;
+                else
+                    continue; // base/index present -> dynamic address, can't resolve
+
+                if (_imports.ByIatVa.ContainsKey(addr)) { importHits.Add(addr); continue; }
+                if (_pe.IsMappedVa(addr)) sink.Add((instr.IP, addr, true));
+            }
+            else if (IsImmediate(kind))
+            {
+                ulong val = instr.GetImmediate(i);
+                // Only treat an immediate as an offset if it lands in real, non-code data.
+                if (_imports.ByIatVa.ContainsKey(val)) { importHits.Add(val); continue; }
+                if (_pe.IsMappedVa(val) && !_pe.IsExecutableVa(val))
+                    sink.Add((instr.IP, val, false));
+            }
+        }
+    }
+
+    private static bool IsImmediate(OpKind kind) => kind is
+        OpKind.Immediate8 or OpKind.Immediate8_2nd or OpKind.Immediate16 or
+        OpKind.Immediate32 or OpKind.Immediate64 or OpKind.Immediate8to16 or
+        OpKind.Immediate8to32 or OpKind.Immediate8to64 or OpKind.Immediate32to64;
+
+    /// <summary>Whether the call instruction at <paramref name="siteVa"/> should be recursed into.</summary>
+    private static bool ShouldFollow(RipRequest req, ulong siteVa) => req.CallMode switch
+    {
+        CallFollowMode.Recursive => true,
+        CallFollowMode.NonRecursive => false,
+        CallFollowMode.Selected => req.FollowedCallSites.Contains(siteVa),
+        _ => true,
+    };
+
+    private static bool IsDirectCall(in Instruction instr) =>
+        instr.FlowControl == FlowControl.Call &&
+        instr.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32 or OpKind.NearBranch16;
+
+    /// <summary>List every direct call in the rip with whether this trace followed it.</summary>
+    private List<CallSiteInfo> BuildCallSites(
+        RipRequest req, List<RippedInstruction> instructions,
+        IReadOnlyDictionary<ulong, Endpoint> endpoints)
+    {
+        var sites = new List<CallSiteInfo>();
+        foreach (var insn in instructions)
+        {
+            if (!IsDirectCall(insn.Instruction)) continue;
+            ulong target = insn.Instruction.NearBranchTarget;
+            bool isEndpoint = endpoints.ContainsKey(target);
+            bool isInternal = !isEndpoint && _pe.IsExecutableVa(target) && _pe.IsMappedVa(target);
+            bool followed = isInternal && ShouldFollow(req, insn.Va);
+            sites.Add(new CallSiteInfo(insn.Va, target, isInternal, isEndpoint, followed));
+        }
+        return sites;
+    }
+
+    private Dictionary<ulong, RipSymbol> BuildSymbols(
+        RipRequest req, List<RippedInstruction> instructions,
+        HashSet<ulong> branchTargets, HashSet<ulong> calledSubs, HashSet<ulong> unfollowedTargets,
+        HashSet<ulong> importHits, HashSet<ulong> endpointHits,
+        IReadOnlyDictionary<ulong, Endpoint> endpoints)
+    {
+        var codeVas = new HashSet<ulong>(instructions.Select(x => x.Va));
+        var symbols = new Dictionary<ulong, RipSymbol>();
+
+        symbols[req.StartVa] = new RipSymbol(req.StartVa, MasmIdentifier(req.Identifier), SymbolKind.Start);
+
+        foreach (var va in calledSubs)
+            if (va != req.StartVa && codeVas.Contains(va))
+                symbols.TryAdd(va, new RipSymbol(va, $"sub_{va:X}", SymbolKind.Sub));
+
+        // Followed call targets that fell outside the ripped set (beyond the cap): external
+        // sub_ stubs, same as deliberately-unfollowed calls — otherwise "call <addr>" has no
+        // label (MASM A2076).
+        foreach (var va in calledSubs)
+            if (va != req.StartVa && !codeVas.Contains(va) && !symbols.ContainsKey(va))
+                symbols.TryAdd(va, new RipSymbol(va, Renamed(req, va, $"sub_{va:X}"), SymbolKind.UnfollowedCall));
+
+        foreach (var va in branchTargets)
+            if (va != req.StartVa && codeVas.Contains(va))
+                symbols.TryAdd(va, new RipSymbol(va, $"loc_{va:X}", SymbolKind.Loc));
+
+        // Internal calls that were deliberately not followed: external sub_ stubs.
+        foreach (var va in unfollowedTargets)
+            if (!codeVas.Contains(va))
+                symbols.TryAdd(va, new RipSymbol(va, Renamed(req, va, $"sub_{va:X}"), SymbolKind.UnfollowedCall));
+
+        // Branch targets that fell outside the ripped set (beyond the instruction cap, or
+        // an unmapped/undecoded path): emit external loc_ stubs so the jump still names a
+        // defined symbol and the rip assembles, instead of a bare address (MASM A2076).
+        foreach (var va in branchTargets)
+            if (va != req.StartVa && !codeVas.Contains(va) && !symbols.ContainsKey(va))
+                symbols.TryAdd(va, new RipSymbol(va, Renamed(req, va, $"loc_{va:X}"), SymbolKind.ExternBranch));
+
+        foreach (var va in importHits)
+            if (_imports.ByIatVa.TryGetValue(va, out var fn))
+                symbols.TryAdd(va, new RipSymbol(va, fn.Symbol, SymbolKind.Import));
+
+        foreach (var va in endpointHits)
+        {
+            string name = Renamed(req, va, endpoints[va].Name ?? $"endpoint_{va:X}");
+            symbols.TryAdd(va, new RipSymbol(va, name, SymbolKind.Endpoint));
+        }
+
+        return symbols;
+    }
+
+    /// <summary>
+    /// Sanitise a user identifier into a valid MASM label: ASCII letters/digits/underscore,
+    /// no leading digit, never empty. Used for the start symbol so the emitted <c>public</c>
+    /// and label can't be broken by spaces or punctuation the user typed.
+    /// </summary>
+    public static string MasmIdentifier(string s)
+    {
+        s = (s ?? "").Trim();
+        if (s.Length == 0) return "Keygen";
+        var chars = s.Select(c =>
+            c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '_' ? c : '_').ToArray();
+        string r = new string(chars);
+        return r[0] is >= '0' and <= '9' ? "_" + r : r;
+    }
+
+    /// <summary>The user's repoint name for <paramref name="va"/>, else <paramref name="fallback"/>.</summary>
+    private static string Renamed(RipRequest req, ulong va, string fallback) =>
+        req.SymbolRenames.TryGetValue(va, out var name) && !string.IsNullOrWhiteSpace(name)
+            ? name.Trim()
+            : fallback;
+
+    private List<DataReference> BuildDataReferences(
+        List<(ulong From, ulong Target, bool ViaMem)> raw,
+        SortedDictionary<ulong, RippedInstruction> code,
+        Dictionary<ulong, RipSymbol> symbols)
+    {
+        var byVa = new Dictionary<ulong, DataReference>();
+        foreach (var (from, target, viaMem) in raw)
+        {
+            // Anything that turned out to be code or an already-named symbol isn't data.
+            if (code.ContainsKey(target) || symbols.ContainsKey(target)) continue;
+            if (_pe.IsExecutableVa(target) && !viaMem) continue;
+
+            if (!byVa.TryGetValue(target, out var dr))
+            {
+                dr = new DataReference(_pe, target, SuggestKind(target), viaMem);
+                byVa[target] = dr;
+            }
+            if (!dr.ReferencedFrom.Contains(from)) dr.ReferencedFrom.Add(from);
+        }
+        return byVa.Values.OrderBy(d => d.Va).ToList();
+    }
+
+    /// <summary>Guess String / WideString / Dword the way Ripper Studio pre-selects the radio button.</summary>
+    private DataRefKind SuggestKind(ulong va)
+    {
+        var bytes = _pe.ReadBytesAtVa(va, 16);
+        if (bytes.Length >= 2 && LooksLikePrintable(bytes))
+            return DataRefKind.String;
+        if (bytes.Length >= 6 && LooksLikeWide(bytes))
+            return DataRefKind.WideString;
+        return DataRefKind.Dword;
+    }
+
+    private static bool LooksLikePrintable(byte[] b)
+    {
+        int printable = 0, checked_ = 0;
+        foreach (byte x in b)
+        {
+            if (x == 0) break;
+            checked_++;
+            if (x >= 0x20 && x < 0x7F) printable++;
+        }
+        return checked_ >= 2 && printable == checked_;
+    }
+
+    /// <summary>UTF-16LE printable-ASCII pattern (c,0,c,0,…) of at least 3 chars before the wide NUL.</summary>
+    private static bool LooksLikeWide(byte[] b)
+    {
+        int chars = 0;
+        for (int i = 0; i + 1 < b.Length; i += 2)
+        {
+            byte lo = b[i], hi = b[i + 1];
+            if (lo == 0 && hi == 0) break;                       // wide NUL terminator
+            if (hi != 0 || lo < 0x20 || lo > 0x7E) return false; // not a printable ASCII-range wide char
+            chars++;
+        }
+        return chars >= 3;
+    }
+
+    /// <summary>
+    /// A reusable Iced <see cref="CodeReader"/> over the image, repositioned per instruction via
+    /// <see cref="SetWindow"/>. Each window is capped at the longest possible x86/x64 instruction
+    /// (15 bytes; 16 to match the old fixed read) and clamped to end-of-file, so the decoder sees
+    /// exactly the bytes the old per-VA <c>ReadBytesAtVa(va, 16)</c> window did and never reads
+    /// past the image. A single instance is created once per trace (single-threaded use).
+    /// </summary>
+    private sealed class PeWindowReader(PeFile pe) : CodeReader
+    {
+        private const int WindowSize = 16;
+        private readonly int _imageLength = pe.Length;
+        private int _pos;
+        private int _end;
+
+        /// <summary>Point the reader at the instruction starting at file <paramref name="offset"/>.</summary>
+        public void SetWindow(int offset)
+        {
+            _pos = offset;
+            _end = (int)Math.Min((long)offset + WindowSize, _imageLength);
+        }
+
+        public override int ReadByte() => _pos < _end ? pe.ReadByteAt(_pos++) : -1;
+    }
+}

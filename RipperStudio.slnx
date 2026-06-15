@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/RipperStudio.Core/RipperStudio.Core.csproj" />
+    <Project Path="src/RipperStudio.Wpf/RipperStudio.Wpf.csproj" />
+  </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/RipperStudio.Smoke/RipperStudio.Smoke.csproj" />
+  </Folder>
+</Solution>

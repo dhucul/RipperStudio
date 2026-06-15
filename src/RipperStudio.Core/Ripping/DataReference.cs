@@ -1,0 +1,234 @@
+using System.Text;
+using RipperStudio.Core.Pe;
+
+namespace RipperStudio.Core.Ripping;
+
+/// <summary>How a data reference should be dumped into the generated assembly.</summary>
+public enum DataRefKind
+{
+    /// <summary>NUL-terminated ASCII string (db "...",0).</summary>
+    String,
+    /// <summary>NUL-terminated UTF-16LE (wide) string (dw 'H','i',...,0).</summary>
+    WideString,
+    /// <summary>Single 32-bit value (dd).</summary>
+    Dword,
+    /// <summary>Single 64-bit value (dq).</summary>
+    Qword,
+    /// <summary>Raw bytes (db 00,01,...).</summary>
+    Bytes,
+}
+
+/// <summary>
+/// A location in the image's data that the ripped code points at. The user
+/// classifies each one (String / Dword / ...) and it is dumped after the code so
+/// the rip reassembles standalone. Mirrors Ripper Studio's "datareference" list.
+/// </summary>
+public sealed class DataReference
+{
+    private readonly PeFile _pe;
+
+    public DataReference(PeFile pe, ulong va, DataRefKind kind, bool viaMemoryAccess)
+    {
+        _pe = pe;
+        Va = va;
+        Kind = kind;
+        ViaMemoryAccess = viaMemoryAccess;
+    }
+
+    /// <summary>VA of the referenced datum.</summary>
+    public ulong Va { get; }
+
+    /// <summary>True if reached through a memory operand ([addr]); false if a pushed/loaded offset.</summary>
+    public bool ViaMemoryAccess { get; }
+
+    /// <summary>Instruction VAs that reference this datum.</summary>
+    public List<ulong> ReferencedFrom { get; } = [];
+
+    /// <summary>User-selectable interpretation. Drives the label prefix and dump.</summary>
+    public DataRefKind Kind { get; set; }
+
+    /// <summary>How many bytes <see cref="Bytes"/> mode dumps (default 16).</summary>
+    public int ByteCount { get; set; } = 16;
+
+    /// <summary>Explicit label override; when null an auto label is derived from <see cref="Kind"/>.</summary>
+    public string? CustomLabel { get; set; }
+
+    public string Label => CustomLabel ?? AutoLabel();
+
+    private string AutoLabel() => Kind switch
+    {
+        DataRefKind.String => "a" + SanitizeString(PreviewString(24)),
+        DataRefKind.WideString => "w" + SanitizeString(PreviewWideString(24)),
+        DataRefKind.Dword => $"dword_{Va:X}",
+        DataRefKind.Qword => $"qword_{Va:X}",
+        DataRefKind.Bytes => $"byte_{Va:X}",
+        _ => $"unk_{Va:X}",
+    };
+
+    /// <summary>Read the ASCIIZ string at this VA (for String mode / previews).</summary>
+    public string PreviewString(int max = 64) => _pe.ReadAsciiZAtVa(Va, max);
+
+    /// <summary>Read the NUL-terminated UTF-16LE string at this VA (for Wide mode / previews).</summary>
+    public string PreviewWideString(int maxChars = 64)
+    {
+        var sb = new StringBuilder();
+        foreach (ushort c in ReadWideChars(maxChars)) sb.Append((char)c);
+        return sb.ToString();
+    }
+
+    /// <summary>The UTF-16LE code units up to the wide NUL (capped at <paramref name="maxChars"/>).</summary>
+    private List<ushort> ReadWideChars(int maxChars)
+    {
+        var bytes = _pe.ReadBytesAtVa(Va, maxChars * 2);
+        var chars = new List<ushort>();
+        for (int i = 0; i + 1 < bytes.Length && chars.Count < maxChars; i += 2)
+        {
+            ushort c = (ushort)(bytes[i] | (bytes[i + 1] << 8));
+            if (c == 0) break;
+            chars.Add(c);
+        }
+        return chars;
+    }
+
+    /// <summary>Hex dump of the first <paramref name="count"/> bytes for the file view.</summary>
+    public string HexPreview(int count = 32)
+    {
+        var b = _pe.ReadBytesAtVa(Va, count);
+        var sb = new StringBuilder();
+        for (int i = 0; i < b.Length; i++)
+        {
+            if (i > 0 && i % 16 == 0) sb.Append('\n');
+            sb.Append(b[i].ToString("X2")).Append(' ');
+        }
+        return sb.ToString().TrimEnd();
+    }
+
+    /// <summary>Render this reference as an assembly data definition line.</summary>
+    public string ToAsm() => ToAsm(Label);
+
+    /// <summary>Render with an externally-resolved (deduplicated) label.</summary>
+    public string ToAsm(string label)
+    {
+        return Kind switch
+        {
+            DataRefKind.String => StringToAsm(label, 4096),
+            DataRefKind.WideString => WideToAsm(label, 1024),
+            DataRefKind.Dword => $"{label,-16} dd 0{_pe.ReadU32AtVa(Va):X8}h",
+            DataRefKind.Qword => $"{label,-16} dq 0{_pe.ReadU64AtVa(Va):X16}h",
+            DataRefKind.Bytes => $"{label,-16} db {BytesList(ByteCount)}",
+            _ => $"{label,-16} dd 0",
+        };
+    }
+
+    /// <summary>
+    /// Wide string as MASM word data: printable chars as 'c', others as 0XXXXh, then a 0
+    /// terminator. Chunked across multiple <c>dw</c> lines (16 items each) because a single
+    /// directive with hundreds of items trips MASM's "statement too complex" (A2042).
+    /// </summary>
+    private string WideToAsm(string label, int maxChars)
+    {
+        var items = ReadWideChars(maxChars)
+            .Select(c => c is >= 0x20 and <= 0x7E && c != '\'' ? $"'{(char)c}'" : $"0{c:X4}h")
+            .ToList();
+        items.Add("0"); // wide NUL terminator
+
+        const int perLine = 16;
+        var sb = new StringBuilder();
+        for (int i = 0; i < items.Count; i += perLine)
+        {
+            if (i > 0) sb.Append('\n');
+            string lbl = i == 0 ? label : "";
+            sb.Append($"{lbl,-16} dw {string.Join(",", items.Skip(i).Take(perLine))}");
+        }
+        return sb.ToString();
+    }
+
+    private string BytesList(int count)
+    {
+        var b = _pe.ReadBytesAtVa(Va, count);
+        if (b.Length == 0) return "0";
+        return string.Join(",", b.Select(x => $"0{x:X2}h"));
+    }
+
+    private static string SanitizeString(string s)
+    {
+        var sb = new StringBuilder();
+        foreach (char c in s)
+            if (char.IsLetterOrDigit(c)) sb.Append(c);
+        return sb.Length == 0 ? "Str" : sb.ToString();
+    }
+
+    /// <summary>
+    /// ASCII string as MASM byte data, then a 0 terminator. Printable runs become "..."
+    /// literals (split so none exceeds MASM's ~255-char literal limit, A2041) and control
+    /// bytes become 0XXh; the items are packed across multiple <c>db</c> lines kept under the
+    /// 512-char line limit (A2039), so an arbitrarily long string still assembles.
+    /// </summary>
+    private string StringToAsm(string label, int maxChars)
+    {
+        var parts = EscapeAsmParts(PreviewString(maxChars));
+        parts.Add("0"); // NUL terminator
+        return PackDataLines(label, "db", parts);
+    }
+
+    /// <summary>Split a raw string into MASM "..." literals (each capped in length) with
+    /// embedded control bytes emitted as 0XXh numbers.</summary>
+    private static List<string> EscapeAsmParts(string s)
+    {
+        const int maxLit = 200; // stay well under MASM's 255-char string-literal limit (A2041)
+        var parts = new List<string>();
+        var lit = new StringBuilder();
+        void Flush()
+        {
+            if (lit.Length > 0) { parts.Add($"\"{lit}\""); lit.Clear(); }
+        }
+        foreach (char c in s)
+        {
+            if (c >= 0x20 && c < 0x7F && c != '"')
+            {
+                lit.Append(c);
+                if (lit.Length >= maxLit) Flush();
+            }
+            else { Flush(); parts.Add($"0{(byte)c:X2}h"); }
+        }
+        Flush();
+        return parts;
+    }
+
+    /// <summary>
+    /// Pack data items onto one or more <paramref name="directive"/> lines: the first carries
+    /// the label, continuations are blank-labelled. Each line is kept under MASM's 512-char
+    /// line limit (A2039) and to a bounded item count so a long datum doesn't trip "statement
+    /// too complex" (A2042).
+    /// </summary>
+    private static string PackDataLines(string label, string directive, List<string> items)
+    {
+        const int maxLineLen = 480;
+        const int maxItems = 32;
+        int prefix = 16 + 1 + directive.Length + 1; // "{label,-16} {directive} "
+        var sb = new StringBuilder();
+        var current = new List<string>();
+        int curLen = 0;
+        bool firstLine = true;
+
+        void Emit()
+        {
+            if (!firstLine) sb.Append('\n');
+            sb.Append($"{(firstLine ? label : ""),-16} {directive} {string.Join(",", current)}");
+            firstLine = false;
+            current.Clear();
+            curLen = 0;
+        }
+
+        foreach (var it in items)
+        {
+            int add = it.Length + (current.Count > 0 ? 1 : 0); // +1 for the comma
+            if (current.Count > 0 && (current.Count >= maxItems || prefix + curLen + add > maxLineLen))
+                Emit();
+            current.Add(it);
+            curLen += add;
+        }
+        Emit(); // always emit a final (possibly only) line
+        return sb.ToString();
+    }
+}
