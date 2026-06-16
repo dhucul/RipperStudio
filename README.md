@@ -90,10 +90,15 @@ address lands on its instruction). **Right-click** a line for *Go to target* and
 
 A **Filter** box above the listing narrows it to only the lines whose text contains what you
 type (case-insensitive) — type `call` to see just the calls, `jmp` for the branches, or a
-register/symbol name to find its uses; **Reset** clears the filter and shows the whole listing
-again. Navigating to a line (following a branch, a *Go to*, back/forward, an xref jump, or
+register/symbol name to find its uses. Multiple space-separated terms are OR'd by default, so
+`cmp mov` shows every `cmp` **and** every `mov` (each line is one instruction, so a line matches
+if it contains *any* term); tick **All terms** to switch to AND, where a line must contain
+*every* term (e.g. `mov eax` then finds only the `mov`s that touch `eax`). Wrap a term in
+double quotes to match a literal phrase including its spaces — `"cmp eax,5"` matches only that
+instruction. **Reset** clears the filter and shows the whole listing again. Navigating to a line (following a branch, a *Go to*, back/forward, an xref jump, or
 syncing from a data reference) auto-clears the filter, so a jump target is never hidden by it.
-The filter otherwise persists across re-traces and is cleared when you load a new file.
+The filter otherwise persists across re-traces; loading a new file clears it and resets the
+**All terms** toggle to the OR default.
 
 ### Repointing external stubs (step 7)
 Endpoints, unfollowed calls and out-of-rip branch targets are emitted as `externdef`

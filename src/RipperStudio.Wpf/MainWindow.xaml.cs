@@ -92,6 +92,9 @@ public partial class MainWindow : Window
 
     private void OnDisasmFilterChanged(object sender, TextChangedEventArgs e) => _disasmView?.Refresh();
 
+    /// <summary>The All-terms (AND/OR) toggle changed — re-apply the filter under the new mode.</summary>
+    private void OnDisasmFilterModeChanged(object sender, RoutedEventArgs e) => _disasmView?.Refresh();
+
     /// <summary>Reset button: clear the filter so the whole listing shows again.</summary>
     private void OnDisasmFilterReset(object sender, RoutedEventArgs e) => DisasmFilterBox.Clear();
 
@@ -105,13 +108,60 @@ public partial class MainWindow : Window
         if (DisasmFilterBox.Text.Length != 0) DisasmFilterBox.Clear();
     }
 
-    /// <summary>Match a disassembly line against the Filter box (substring of the line text,
-    /// case-insensitive). Empty filter shows everything (and skips materialising line text).</summary>
+    /// <summary>Match a disassembly line against the Filter box. The query is tokenised into
+    /// terms (see <see cref="ParseFilterTerms"/>); by default a line matches if it contains
+    /// <em>any</em> term (OR), so "cmp mov" shows every cmp and every mov. With the "All terms"
+    /// box ticked a line must contain <em>every</em> term (AND), e.g. "mov eax" finds only movs
+    /// touching eax. Wrap a term in double quotes to match a literal phrase including its spaces,
+    /// e.g. "cmp eax,5". All matching is case-insensitive. Empty filter (or one with no real
+    /// terms) shows everything.</summary>
     private bool DisasmFilter(object item)
     {
         string q = DisasmFilterBox?.Text?.Trim() ?? "";
         if (q.Length == 0) return true;
-        return item is DisasmLine line && line.Text.Contains(q, StringComparison.OrdinalIgnoreCase);
+        if (item is not DisasmLine line) return false;
+        var terms = ParseFilterTerms(q);
+        if (terms.Count == 0) return true;   // nothing to filter on (e.g. an empty "")
+        bool requireAll = DisasmFilterAndBox?.IsChecked == true;
+        foreach (string term in terms)
+        {
+            bool hit = line.Text.Contains(term, StringComparison.OrdinalIgnoreCase);
+            if (requireAll) { if (!hit) return false; }   // AND: any miss rejects the line
+            else if (hit) return true;                    // OR: any hit accepts the line
+        }
+        return requireAll;   // AND: every term matched; OR: none did
+    }
+
+    /// <summary>Split a filter query into terms. Whitespace separates terms, but text inside
+    /// double quotes is a single term — spaces and all — so <c>"cmp eax,5"</c> matches that
+    /// literal phrase. Empty terms (e.g. <c>""</c>) are dropped; an unclosed quote runs to the
+    /// end of the query so the filter keeps narrowing while the closing quote is still being typed.</summary>
+    private static List<string> ParseFilterTerms(string q)
+    {
+        var terms = new List<string>();
+        int i = 0, n = q.Length;
+        while (i < n)
+        {
+            while (i < n && char.IsWhiteSpace(q[i])) i++;   // skip space between terms
+            if (i >= n) break;
+
+            string term;
+            if (q[i] == '"')                                 // quoted: one term up to the next quote
+            {
+                int start = ++i;
+                while (i < n && q[i] != '"') i++;
+                term = q[start..i];
+                if (i < n) i++;                              // consume the closing quote
+            }
+            else                                            // bare: up to the next space or quote
+            {
+                int start = i;
+                while (i < n && !char.IsWhiteSpace(q[i]) && q[i] != '"') i++;
+                term = q[start..i];
+            }
+            if (term.Length != 0) terms.Add(term);
+        }
+        return terms;
     }
 
     /// <summary>Match a data ref against the Filter box (address / label / type / string content).</summary>
@@ -250,6 +300,7 @@ public partial class MainWindow : Window
         _symbolRenames.Clear();
         DataSearchBox.Clear();      // filter is per-file
         DisasmFilterBox.Clear();    // (same — the disassembly filter is per-file)
+        DisasmFilterAndBox.IsChecked = false; // reset AND/OR mode back to the OR default
         ClearFileView();
 
         MessageLog.Clear();

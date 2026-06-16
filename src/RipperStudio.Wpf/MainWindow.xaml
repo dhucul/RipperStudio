@@ -481,15 +481,20 @@
                                  ToolTip="Hex address to jump to. Double-click a branch to follow it; Enter follows; Esc goes back."/>
                     </DockPanel>
                     <!-- Filter bar: show only lines whose text contains the query (e.g. type "call"
-                         to list just the calls). Reset clears it and shows the whole listing. -->
+                         to list just the calls). Multiple terms are OR'd by default; tick "All terms"
+                         to require every term (AND). Reset clears it and shows the whole listing. -->
                     <DockPanel DockPanel.Dock="Top" Margin="2,0,2,4">
                         <TextBlock Text="Filter" DockPanel.Dock="Left" VerticalAlignment="Center"
                                    Foreground="#9CDCFE" Margin="0,0,6,0"/>
                         <Button x:Name="DisasmFilterResetButton" DockPanel.Dock="Right" Content="Reset" Width="52"
                                 Click="OnDisasmFilterReset" ToolTip="Clear the filter and show every line."/>
+                        <CheckBox x:Name="DisasmFilterAndBox" DockPanel.Dock="Right" Content="All terms"
+                                  VerticalAlignment="Center" Margin="0,0,8,0" Foreground="#9CDCFE"
+                                  Checked="OnDisasmFilterModeChanged" Unchecked="OnDisasmFilterModeChanged"
+                                  ToolTip="On: a line must contain ALL space-separated terms (AND). Off: any term (OR)."/>
                         <TextBox x:Name="DisasmFilterBox" FontFamily="Consolas" FontSize="12" Margin="0,0,6,0"
                                  VerticalContentAlignment="Center" TextChanged="OnDisasmFilterChanged"
-                                 ToolTip="Show only disassembly lines containing this text (e.g. 'call', 'jmp', a register or symbol). Case-insensitive."/>
+                                 ToolTip="Show disassembly lines containing this text (e.g. 'call', 'jmp', a register or symbol). Space-separated terms match any (OR), or all with 'All terms'. Wrap a term in double-quotes to match a literal phrase with spaces (e.g. &quot;cmp eax,5&quot;). Case-insensitive."/>
                     </DockPanel>
                     <ListBox x:Name="DisasmList" FontFamily="Consolas" FontSize="12"
                          VirtualizingStackPanel.IsVirtualizing="True"
