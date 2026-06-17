@@ -3,7 +3,7 @@
 ; Produces dist\RipperStudioSetup.exe from the self-contained publish in dist\publish.
 
 #define MyAppName "RipperStudio Modern"
-#define MyAppVersion "1.5"
+#define MyAppVersion "1.6"
 #define MyAppPublisher "RipperStudio Modern"
 #define MyAppExeName "RipperStudio.exe"
 
@@ -33,7 +33,7 @@ OutputBaseFilename=RipperStudioSetup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-VersionInfoVersion=1.5.0.0
+VersionInfoVersion=1.6.0.0
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription={#MyAppName} Setup
 

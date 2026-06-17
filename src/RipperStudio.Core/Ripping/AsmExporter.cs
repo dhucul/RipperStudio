@@ -29,18 +29,17 @@ public sealed class AsmExporter
         var sb = new StringBuilder();
 
         WriteHeader(sb, rip, sourcePath);
+        WriteLinkerDirectives(sb, rip);
         WriteIncludeLibs(sb, rip);
         WriteExterns(sb, rip);
         WriteData(sb, rip, dataLabels);
         WriteCode(sb, rip, formatter);
 
         sb.AppendLine();
-        // Designate the ripped entry as the module's entry point so a standalone link has
-        // one -- a bare END leaves the linker with none (LINK fatal error LNK1561 / a
-        // fallback hunt for _mainCRTStartup). The reassembly check never caught this
-        // because it only runs `ml /c` (assemble, no link). ml records the entry in the
-        // COFF obj via `end <label>`; ml64 forbids an operand on END (error A2008), so
-        // 64-bit rips keep a bare END and hand the entry to LINK via /ENTRY (header note).
+        // 32-bit ml also records the entry in the COFF obj via `end <label>` (idiomatic, and
+        // a belt-and-suspenders alongside the .drectve directive). ml64 forbids an operand on
+        // END (error A2008), so a 64-bit rip keeps a bare END and relies on the .drectve
+        // section above to carry the entry point.
         sb.AppendLine(_pe.Is64Bit ? "end" : $"end {EntryName(rip)}");
         return sb.ToString();
     }
@@ -48,6 +47,27 @@ public sealed class AsmExporter
     /// <summary>The (sanitised) label of the ripped entry; matches the emitted <c>public</c> line.</summary>
     private static string EntryName(RipResult rip) =>
         rip.Symbols.TryGetValue(rip.StartVa, out var startSym) ? startSym.Name : rip.Request.Identifier;
+
+    /// <summary>The /subsystem the linker should target, taken from the source image
+    /// (Windows GUI vs console), defaulting to console for anything unusual.</summary>
+    private string SubsystemName() => _pe.Subsystem == 2 ? "windows" : "console";
+
+    /// <summary>
+    /// Emit a <c>.drectve</c> section carrying <c>-entry</c> and <c>-subsystem</c> — the same
+    /// mechanism the C compiler uses for <c>#pragma comment(linker, …)</c>. The linker reads
+    /// these as if passed on its command line, so the object self-links to an EXE with no flags.
+    /// This is the only way to set the entry point for a 64-bit rip (ml64's END takes no
+    /// operand); without it a plain <c>ml64 file.asm</c> fails with LINK error LNK1561.
+    /// </summary>
+    private void WriteLinkerDirectives(StringBuilder sb, RipResult rip)
+    {
+        sb.AppendLine("; ---- linker directives: make the object self-link to a standalone EXE ----");
+        sb.AppendLine("drectve segment info alias(\".drectve\") read");
+        sb.AppendLine($"    byte \"-entry:{EntryName(rip)} \"");
+        sb.AppendLine($"    byte \"-subsystem:{SubsystemName()} \"");
+        sb.AppendLine("drectve ends");
+        sb.AppendLine();
+    }
 
     private void WriteHeader(StringBuilder sb, RipResult rip, string sourcePath)
     {
@@ -63,23 +83,22 @@ public sealed class AsmExporter
         sb.AppendLine(";==============================================================================");
         sb.AppendLine();
 
-        string entry = EntryName(rip);
+        // The object embeds its entry point and subsystem (the .drectve section below), so it
+        // links to a standalone EXE with no /entry or /subsystem flags needed.
         if (_pe.Is64Bit)
         {
-            // ml64 is flat-model with no .model line. Its END takes no operand, so the
-            // entry point is handed to the linker via /ENTRY instead of `end <label>`.
             sb.AppendLine("; 64-bit rip: assemble with ml64 (flat model, no .model line).");
-            sb.AppendLine("; Build to a standalone EXE:");
-            sb.AppendLine(";     ml64 /c <file>.asm");
-            sb.AppendLine($";     link /subsystem:console /entry:{entry} <file>.obj");
+            sb.AppendLine("; Build to a standalone EXE (entry + subsystem are embedded, see .drectve below):");
+            sb.AppendLine(";     ml64 <file>.asm                       ; assembles AND links to <file>.exe");
+            sb.AppendLine(";     (reassembly check only: ml64 /c <file>.asm)");
         }
         else
         {
             // .686p + .xmm so ripped SSE/SSE2 code (xorps, movdqa, …) assembles;
             // plain .386 rejects it with MASM error A2085.
-            sb.AppendLine("; Build to a standalone EXE (entry point is set by `end " + entry + "` below):");
-            sb.AppendLine(";     ml /c /coff <file>.asm");
-            sb.AppendLine(";     link /subsystem:console <file>.obj");
+            sb.AppendLine("; Build to a standalone EXE (entry + subsystem are embedded, see .drectve below):");
+            sb.AppendLine(";     ml <file>.asm                         ; assembles AND links to <file>.exe");
+            sb.AppendLine(";     (reassembly check only: ml /c /coff <file>.asm)");
         }
         sb.AppendLine("; Provide or repoint the externdef stubs below before linking, or they link as");
         sb.AppendLine("; unresolved externals; referenced imports are matched to import libraries via");

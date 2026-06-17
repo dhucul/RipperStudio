@@ -18,7 +18,7 @@ Companion to **SnippetCreatorModern** — same stack (.NET 10, WPF, the
 | **3.** Enter the start **Virtual address** and an **Identifier** label | *Trace setup* box (`StartVaBox`, `IdentifierBox`). The start point receives the label you call from your keygen. |
 | **4.** Add the sprintf address as an **Endpoint** so it isn't ripped | *Endpoints* list. The trace never decodes inside an endpoint; calls to it become an external label you repoint later. A separate **Stop after** list is the *inclusive* counterpart — the instruction at that address **is** ripped, but the trace doesn't follow past it (handy to cap a rip at a known last instruction, e.g. a function's `ret`). |
 | **5.** **Start trace** → disassembly + data references; classify each as String/Dword | `Start trace` runs `RipEngine.Trace`. The **Disassembly** view shows the symbolicated listing (and is navigable — see below); the **Data references** grid + **Reference type** radios (String / **Wide** UTF-16 / Dword / Qword / Bytes) + **File view** (bytes / ascii / utf-16 preview + referenced-from) let you classify each ref. ASCII and wide (UTF-16LE) strings are auto-detected; wide strings dump as `dw 'h','i',…,0`. |
-| **6.** **Save to .asm** | `Save to .asm` → `AsmExporter` writes a complete listing: the assembler directives (`.686p`/`.xmm`/`.model flat, stdcall` for 32-bit; flat ml64 for 64-bit), `includelib` lines for the imports the rip references, the `externdef` stubs, the `.data` block and the `.code`, ending with `end <entry>` so the rip links to a standalone EXE (see *Building the rip*). Or **Export bytes…** dumps the ripped code as a C `unsigned char[]` / raw `.bin` (`ByteExporter`). |
+| **6.** **Save to .asm** | `Save to .asm` → `AsmExporter` writes a complete listing: the assembler directives (`.686p`/`.xmm`/`.model flat, stdcall` for 32-bit; flat ml64 for 64-bit), a `.drectve` section embedding the entry point + subsystem, `includelib` lines for the imports the rip references, the `externdef` stubs, the `.data` block and the `.code`. The object self-links, so `ml`/`ml64 <file>.asm` builds a standalone EXE with no extra flags (see *Building the rip*). Or **Export bytes…** dumps the ripped code as a C `unsigned char[]` / raw `.bin` (`ByteExporter`). |
 | **7.** Swap `call 467AB4` for `call wsprintfA`, add UI | **Repoint…** assigns each external stub an import or custom name in-tool (see below); the rest (your own UI) is the hand-written half. |
 
 ## Architecture
@@ -32,7 +32,7 @@ src/RipperStudio.Core
     RipResult        instructions, symbols, data refs, warnings
     DataReference    a classified datum (String/Dword/Qword/Bytes) + dump rendering
     RipFormatter     shared Iced/MASM formatting + unique label assignment
-    AsmExporter      full .asm emission (directives / includelib / externs / .data / .code / end <entry>)
+    AsmExporter      full .asm emission (directives / .drectve entry+subsystem / includelib / externs / .data / .code)
     SymbolRenames    (on RipRequest) repoint external stubs to imports/custom names
     Reassembler      assemble the generated .asm with MASM (ml/ml64) to verify it
     RoundTripVerifier re-encode each instruction and check it reproduces the original bytes
@@ -140,22 +140,28 @@ assembles.
 
 ### Building the rip into a standalone EXE
 *Assembling* (the reassembly check above, `ml /c`) and *linking* are different steps: the
-check stops at the object file, so it never needs an entry point. The saved `.asm` carries
-what a real **link** needs:
+check stops at the object file, so it never needs an entry point. The saved `.asm` makes its
+object **self-linking** so a plain `ml <file>.asm` / `ml64 <file>.asm` (which assembles *and*
+links) produces an EXE with no extra flags:
 
-- **An entry point.** The ripped entry is exported as a `public` label and the listing ends
-  with `end <entry>` (32-bit), so `link` finds it with no extra flags — without it the linker
-  fails with `LNK1561: entry point must be defined`. ml64 forbids an operand on `END`, so a
-  64-bit rip keeps a bare `end` and the header prints the `link /entry:<entry>` form instead.
-- **Import libraries.** `AsmExporter` emits an `includelib` line for every import the rip
-  references (and for any stub you repointed onto a real import name), mapping each DLL to its
-  library by the SDK convention (`USER32.dll` → `user32.lib`). Edit a line if a DLL has no
-  same-named `.lib` (e.g. some API-set umbrellas).
+- **An entry point + subsystem.** `AsmExporter` emits a `.drectve` section carrying
+  `-entry:<entry>` and `-subsystem:<windows|console>` (taken from the source image) — the same
+  mechanism the C compiler uses for `#pragma comment(linker, …)`. The linker reads these as if
+  passed on its command line, so it never hits `LNK1561: entry point must be defined` or
+  `LNK1221: a subsystem can't be inferred`. This is the only way to set the entry for a 64-bit
+  rip — ml64 forbids an operand on `END`, so `end <entry>` (which 32-bit `ml` honours) is not
+  an option there. The entry is also exported as a `public` label, and 32-bit additionally ends
+  with `end <entry>`.
+- **Import libraries.** It emits an `includelib` line for every import the rip references (and
+  for any stub you repointed onto a real import name), mapping each DLL to its library by the
+  SDK convention (`USER32.dll` → `user32.lib`). Edit a line if a DLL has no same-named `.lib` —
+  e.g. an API-set umbrella like `api-ms-win-core-*.dll`, which has no standalone import lib.
 
-The header of every saved `.asm` prints the exact assemble + link command lines for that
-image's bitness. A clean **standalone** link additionally requires that no `externdef` stub is
-left unresolved — rip recursively (or provide the stubs) and repoint endpoints/imports first,
-or those become `LNK2001` unresolved externals.
+Build from a *Visual Studio Native Tools Command Prompt* (so `ml`/`ml64`/`link` and the `LIB`
+import-library path are set); the header of every saved `.asm` prints the exact command. A
+clean **standalone** link additionally requires that no `externdef` stub is left unresolved —
+rip recursively (or provide the stubs) and repoint endpoints/imports first, or those become
+`LNK2001` unresolved externals.
 
 ## Build & run
 
@@ -181,11 +187,11 @@ echo under the start field shows the resolved counterpart (VA↔RVA). Everything
 tool *displays* (disassembly, data refs, labels, `.asm`) stays in VA, the canonical
 form; RVA is only an input convenience.
 
-The generated `.asm` assembles as-is and carries the directives, `includelib` lines and
-`end <entry>` a standalone link needs (see *Building the rip into a standalone EXE*). It is
-still a starting point: the `externdef` endpoint/import stubs are the parts you finish by
-hand — repointing them, exactly as the original tutorial's step 7 describes — before a clean
-standalone link.
+The generated `.asm` assembles as-is and its object self-links (the directives, `.drectve`
+entry/subsystem and `includelib` lines a standalone link needs — see *Building the rip into a
+standalone EXE*). It is still a starting point: the `externdef` endpoint/import stubs are the
+parts you finish by hand — repointing them, exactly as the original tutorial's step 7
+describes — before a clean standalone link.
 
 > Debug hook: `RipperStudio.exe --demo <file> <startVaHex> [endpointVaHex …]` loads a
 > file and runs a trace on startup (used for screenshots / driving the UI headless).

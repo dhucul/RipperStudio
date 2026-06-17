@@ -79,6 +79,11 @@ public sealed class PeFile
         : ReadU32(OptionalHeaderOffset + 28);
 
     public uint SizeOfHeaders => ReadU32(OptionalHeaderOffset + 60);
+
+    /// <summary>IMAGE_SUBSYSTEM (2 = Windows GUI, 3 = Windows console). The layout from this
+    /// field on is identical for PE32 and PE32+, so the offset is unconditional.</summary>
+    public ushort Subsystem => ReadU16(OptionalHeaderOffset + 68);
+
     public uint NumberOfRvaAndSizes => ReadU32(OptionalHeaderOffset + (Is64Bit ? 108 : 92));
 
     private int DataDirectoryBase => OptionalHeaderOffset + (Is64Bit ? 112 : 96);
