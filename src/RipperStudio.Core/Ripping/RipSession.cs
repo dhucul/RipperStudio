@@ -49,7 +49,7 @@ public sealed class RipSession
     public RipResult Trace(RipRequest request, System.Threading.CancellationToken token = default) =>
         _engine.Trace(request, token);
 
-    public string ExportAsm(RipResult rip) => new AsmExporter(Pe).Export(rip, SourcePath);
+    public string ExportAsm(RipResult rip) => new AsmExporter(Pe, Imports).Export(rip, SourcePath);
 
     /// <summary>Assemble the generated .asm with MASM to verify the rip reassembles.</summary>
     public ReassemblyResult CheckReassembly(RipResult rip, string? assemblerOverride = null) =>

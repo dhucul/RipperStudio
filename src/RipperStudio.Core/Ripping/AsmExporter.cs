@@ -13,8 +13,13 @@ namespace RipperStudio.Core.Ripping;
 public sealed class AsmExporter
 {
     private readonly PeFile _pe;
+    private readonly ImportTable _imports;
 
-    public AsmExporter(PeFile pe) => _pe = pe;
+    public AsmExporter(PeFile pe, ImportTable imports)
+    {
+        _pe = pe;
+        _imports = imports;
+    }
 
     public string Export(RipResult rip, string sourcePath)
     {
@@ -24,14 +29,25 @@ public sealed class AsmExporter
         var sb = new StringBuilder();
 
         WriteHeader(sb, rip, sourcePath);
+        WriteIncludeLibs(sb, rip);
         WriteExterns(sb, rip);
         WriteData(sb, rip, dataLabels);
         WriteCode(sb, rip, formatter);
 
         sb.AppendLine();
-        sb.AppendLine("end");
+        // Designate the ripped entry as the module's entry point so a standalone link has
+        // one -- a bare END leaves the linker with none (LINK fatal error LNK1561 / a
+        // fallback hunt for _mainCRTStartup). The reassembly check never caught this
+        // because it only runs `ml /c` (assemble, no link). ml records the entry in the
+        // COFF obj via `end <label>`; ml64 forbids an operand on END (error A2008), so
+        // 64-bit rips keep a bare END and hand the entry to LINK via /ENTRY (header note).
+        sb.AppendLine(_pe.Is64Bit ? "end" : $"end {EntryName(rip)}");
         return sb.ToString();
     }
+
+    /// <summary>The (sanitised) label of the ripped entry; matches the emitted <c>public</c> line.</summary>
+    private static string EntryName(RipResult rip) =>
+        rip.Symbols.TryGetValue(rip.StartVa, out var startSym) ? startSym.Name : rip.Request.Identifier;
 
     private void WriteHeader(StringBuilder sb, RipResult rip, string sourcePath)
     {
@@ -47,20 +63,79 @@ public sealed class AsmExporter
         sb.AppendLine(";==============================================================================");
         sb.AppendLine();
 
+        string entry = EntryName(rip);
         if (_pe.Is64Bit)
         {
-            sb.AppendLine("; 64-bit rip: assemble with ml64 (no .model line).");
+            // ml64 is flat-model with no .model line. Its END takes no operand, so the
+            // entry point is handed to the linker via /ENTRY instead of `end <label>`.
+            sb.AppendLine("; 64-bit rip: assemble with ml64 (flat model, no .model line).");
+            sb.AppendLine("; Build to a standalone EXE:");
+            sb.AppendLine(";     ml64 /c <file>.asm");
+            sb.AppendLine($";     link /subsystem:console /entry:{entry} <file>.obj");
         }
         else
         {
             // .686p + .xmm so ripped SSE/SSE2 code (xorps, movdqa, …) assembles;
             // plain .386 rejects it with MASM error A2085.
+            sb.AppendLine("; Build to a standalone EXE (entry point is set by `end " + entry + "` below):");
+            sb.AppendLine(";     ml /c /coff <file>.asm");
+            sb.AppendLine(";     link /subsystem:console <file>.obj");
+        }
+        sb.AppendLine("; Provide or repoint the externdef stubs below before linking, or they link as");
+        sb.AppendLine("; unresolved externals; referenced imports are matched to import libraries via");
+        sb.AppendLine("; the includelib lines below (edit them if a DLL has no same-named .lib).");
+        sb.AppendLine();
+
+        if (!_pe.Is64Bit)
+        {
             sb.AppendLine(".686p");
             sb.AppendLine(".xmm");
             sb.AppendLine(".model flat, stdcall");
             sb.AppendLine("option casemap:none");
+            sb.AppendLine();
         }
+    }
+
+    private void WriteIncludeLibs(StringBuilder sb, RipResult rip)
+    {
+        if (_imports.Count == 0) return;
+
+        // Names the rip references that an import library can satisfy: genuine IAT imports,
+        // plus any endpoint / unfollowed-call / out-of-rip-branch stub the user repointed onto
+        // a real import name (tutorial step 7: sub_467AB4 -> wsprintfA). Both would otherwise
+        // link as unresolved externals.
+        var referenced = rip.Symbols.Values
+            .Where(s => s.Kind is SymbolKind.Import or SymbolKind.Endpoint
+                                or SymbolKind.UnfollowedCall or SymbolKind.ExternBranch)
+            .Select(s => s.Name)
+            .ToHashSet(StringComparer.Ordinal);
+
+        // Map each referenced import to the .lib that provides it via the SDK dll<->lib name
+        // convention (user32.dll -> user32.lib). That resolves the bulk of system imports;
+        // api-set / unusually-named DLLs may need the line edited, hence "starting point".
+        var libs = _imports.Functions
+            .Where(f => referenced.Contains(f.Symbol))
+            .Select(f => LibName(f.Dll))
+            .OfType<string>()
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(l => l, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (libs.Count == 0) return;
+
+        sb.AppendLine("; ---- import libraries (link resolves the imports below against these) ----");
+        foreach (var lib in libs)
+            sb.AppendLine($"includelib {lib}");
         sb.AppendLine();
+    }
+
+    /// <summary>The import library backing a DLL via the SDK naming convention, e.g.
+    /// "USER32.dll" -> "user32.lib". Null for an unknown/blank module name.</summary>
+    private static string? LibName(string dll)
+    {
+        if (string.IsNullOrWhiteSpace(dll) || dll == "?") return null;
+        string baseName = dll.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? dll[..^4] : dll;
+        if (baseName.Length == 0) return null;
+        return baseName.ToLowerInvariant() + ".lib";
     }
 
     private void WriteExterns(StringBuilder sb, RipResult rip)
@@ -126,9 +201,9 @@ public sealed class AsmExporter
         // (the code below is emitted in control-flow order, the entry first) rather than
         // wrapped in a proc: a code label inside a proc is scope-local and cannot be made
         // PUBLIC (MASM error A2203), and the entry need not be the proc's first line anyway.
-        // Use the start symbol's (sanitised) name so `public` matches the emitted label.
-        string entryName = rip.Symbols.TryGetValue(rip.StartVa, out var startSym)
-            ? startSym.Name : rip.Request.Identifier;
+        // Use the start symbol's (sanitised) name so `public` matches the emitted label
+        // (and the `end <label>` / `/entry:` the header points at).
+        string entryName = EntryName(rip);
         sb.AppendLine($"public {entryName}");
         sb.AppendLine();
 
