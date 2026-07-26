@@ -9,10 +9,32 @@ $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try
 {
+    $distRoot = [IO.Path]::GetFullPath((Join-Path $root 'dist'))
+    $publishDir = [IO.Path]::GetFullPath((Join-Path $distRoot 'publish'))
+    $requiredPrefix = $distRoot.TrimEnd([IO.Path]::DirectorySeparatorChar) +
+        [IO.Path]::DirectorySeparatorChar
+    if (-not $publishDir.StartsWith($requiredPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to clean publish directory outside '$distRoot'."
+    }
+    if (Test-Path -LiteralPath $publishDir) {
+        Remove-Item -LiteralPath $publishDir -Recurse -Force
+    }
+
     Write-Host "==> Publishing self-contained build..." -ForegroundColor Cyan
     dotnet publish src/RipperStudio.Wpf/RipperStudio.Wpf.csproj `
-        -c Release -r win-x64 --self-contained true -o dist/publish
+        -c Release -r win-x64 --self-contained true -o $publishDir
     if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed." }
+
+    $versionJson = dotnet msbuild src/RipperStudio.Wpf/RipperStudio.Wpf.csproj `
+        -getProperty:Version -getProperty:FileVersion -nologo
+    if ($LASTEXITCODE -ne 0) { throw "Could not read application version from MSBuild." }
+    $versions = ($versionJson -join [Environment]::NewLine) | ConvertFrom-Json
+    $appVersion = $versions.Properties.Version
+    $fileVersion = $versions.Properties.FileVersion
+    if ([string]::IsNullOrWhiteSpace($appVersion) -or
+        [string]::IsNullOrWhiteSpace($fileVersion)) {
+        throw "MSBuild returned an empty application version."
+    }
 
     $candidates = @(
         "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
@@ -25,7 +47,8 @@ try
     }
 
     Write-Host "==> Compiling installer with $iscc ..." -ForegroundColor Cyan
-    & $iscc "installer\RipperStudio.iss"
+    & $iscc "/DMyAppVersion=$appVersion" "/DMyAppFileVersion=$fileVersion" `
+        "installer\RipperStudio.iss"
     if ($LASTEXITCODE -ne 0) { throw "ISCC compile failed." }
 
     Write-Host "==> Done: dist\RipperStudioSetup.exe" -ForegroundColor Green

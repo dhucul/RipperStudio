@@ -167,6 +167,7 @@ rip recursively (or provide the stubs) and repoint endpoints/imports first, or t
 
 ```powershell
 dotnet build RipperStudio.slnx
+dotnet test RipperStudio.slnx --configuration Release
 
 # UI
 dotnet run --project src/RipperStudio.Wpf

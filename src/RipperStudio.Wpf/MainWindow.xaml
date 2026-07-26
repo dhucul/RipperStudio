@@ -370,7 +370,7 @@
                             ToolTip="Assemble the generated .asm with MASM (ml/ml64) to verify the rip reassembles."/>
                 </StackPanel>
 
-                <GroupBox DockPanel.Dock="Top" Header="Trace setup">
+                <GroupBox x:Name="TraceSetupGroup" DockPanel.Dock="Top" Header="Trace setup">
                     <StackPanel>
                         <DockPanel>
                             <Label Content="Start address" DockPanel.Dock="Left"/>
@@ -411,11 +411,11 @@
                     </StackPanel>
                 </GroupBox>
 
-                <GroupBox DockPanel.Dock="Top" Header="Endpoints (trace boundaries)">
+                <GroupBox x:Name="EndpointsGroup" DockPanel.Dock="Top" Header="Endpoints (trace boundaries)">
                     <DockPanel>
                         <DockPanel DockPanel.Dock="Bottom">
-                            <Button Content="Add" Click="OnAddEndpoint" Width="60"/>
-                            <Button Content="Remove" Click="OnRemoveEndpoint" Width="70"/>
+                            <Button x:Name="AddEndpointButton" Content="Add" Click="OnAddEndpoint" Width="60"/>
+                            <Button x:Name="RemoveEndpointButton" Content="Remove" Click="OnRemoveEndpoint" Width="70"/>
                             <TextBox x:Name="EndpointVaBox" FontFamily="Consolas" FontSize="12" Margin="2"
                                      VerticalContentAlignment="Center"
                                      ToolTip="Hex address, interpreted per the VA/RVA mode above. Prefix with + to force RVA."/>
@@ -425,11 +425,11 @@
                     </DockPanel>
                 </GroupBox>
 
-                <GroupBox DockPanel.Dock="Top" Header="Stop after (inclusive — keeps this instruction)">
+                <GroupBox x:Name="StopAfterGroup" DockPanel.Dock="Top" Header="Stop after (inclusive — keeps this instruction)">
                     <DockPanel>
                         <DockPanel DockPanel.Dock="Bottom">
-                            <Button Content="Add" Click="OnAddStopAfter" Width="60"/>
-                            <Button Content="Remove" Click="OnRemoveStopAfter" Width="70"/>
+                            <Button x:Name="AddStopAfterButton" Content="Add" Click="OnAddStopAfter" Width="60"/>
+                            <Button x:Name="RemoveStopAfterButton" Content="Remove" Click="OnRemoveStopAfter" Width="70"/>
                             <TextBox x:Name="StopAfterVaBox" FontFamily="Consolas" FontSize="12" Margin="2"
                                      VerticalContentAlignment="Center"
                                      ToolTip="Hex address. The instruction here IS ripped, but the trace won't follow past it (e.g. a function's ret). Prefix with + to force RVA."/>
@@ -440,7 +440,7 @@
                 </GroupBox>
 
                 <!-- Fills the remaining space; scrolls when there are many calls. -->
-                <GroupBox Header="Calls (tick to follow in Selected mode)">
+                <GroupBox x:Name="CallsGroup" Header="Calls (tick to follow in Selected mode)">
                     <ListView x:Name="CallList" FontFamily="Consolas" FontSize="11">
                         <ListView.View>
                             <GridView>

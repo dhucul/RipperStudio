@@ -77,12 +77,10 @@ public static class RipFormatter
         foreach (var s in rip.Symbols.Values) used.Add(s.Name);
         foreach (var d in rip.DataReferences.OrderBy(x => x.Va))
         {
-            string label = d.Label;
-            if (!used.Add(label))
-            {
-                label = $"{d.Label}_{d.Va:X}";
-                used.Add(label);
-            }
+            string baseLabel = RipEngine.MasmIdentifier(d.Label);
+            string label = baseLabel;
+            for (int suffix = 0; !used.Add(label); suffix++)
+                label = $"{baseLabel}_{d.Va:X}_{suffix}";
             result[d.Va] = label;
         }
         return result;
@@ -280,7 +278,9 @@ public sealed class DisasmRenderer
 /// </summary>
 internal static class MasmReserved
 {
-    public static readonly IReadOnlyCollection<string> Words = BuildWords();
+    private static readonly HashSet<string> WordSet = BuildWords();
+    public static IReadOnlyCollection<string> Words => WordSet;
+    public static bool IsReserved(string value) => WordSet.Contains(value);
 
     private static HashSet<string> BuildWords()
     {
@@ -291,7 +291,17 @@ internal static class MasmReserved
             "ax","cx","dx","bx","sp","bp","si","di",
             "es","cs","ss","ds","fs","gs",
             "ip","eip","rip","flags","eflags","rflags","st",
+            // MASM declarations, operators, and control words
+            "alias","align","assume","at","byte","code","comm","common","const",
+            "data","db","dd","df","dosseg","dq","dt","dup","dw","dword","else",
+            "elseif","end","endif","endm","endp","ends","equ","even","externdef",
+            "far","for","forc","if","ifdef","ifndef","include","includelib","label",
+            "local","macro","model","near","nothing","offset","option","org","proc",
+            "proto","ptr","public","purge","qword","record","repeat","segment",
+            "sizeof","stdcall","struc","struct","textequ","this","typedef","union",
+            "until","while","word",
         };
+        foreach (string mnemonic in Enum.GetNames<Mnemonic>()) w.Add(mnemonic);
         // 32/64-bit GPRs
         foreach (var r in new[] { "ax","cx","dx","bx","sp","bp","si","di" })
         {

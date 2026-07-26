@@ -23,6 +23,9 @@ public sealed class AsmExporter
 
     public string Export(RipResult rip, string sourcePath)
     {
+        if (rip.InstructionCount == 0)
+            throw new InvalidOperationException("Cannot export an empty rip.");
+
         var dataLabels = RipFormatter.BuildDataLabels(rip);
         var names = RipFormatter.BuildNameMap(rip);
         var formatter = RipFormatter.Create(names, signedImmediates: true);

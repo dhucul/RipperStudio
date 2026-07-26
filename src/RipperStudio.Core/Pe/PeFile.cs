@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.IO.MemoryMappedFiles;
 using System.Text;
 
@@ -9,11 +10,12 @@ namespace RipperStudio.Core.Pe;
 /// full editable PeFile used elsewhere — just enough to map RVAs/VAs to file
 /// offsets, enumerate sections, and pull bytes out for disassembly.
 /// </summary>
-public sealed class PeFile
+public sealed class PeFile : IDisposable
 {
     private readonly MemoryMappedFile _mmf;
     private readonly MemoryMappedViewAccessor _view;
     private readonly int _length;
+    private bool _disposed;
 
     private PeFile(MemoryMappedFile mmf, MemoryMappedViewAccessor view, int length)
     {
@@ -26,23 +28,35 @@ public sealed class PeFile
 
     /// <summary>
     /// Memory-map the file read-only so only the touched pages stay resident — the ripper
-    /// reads small slices, so a large target needn't sit fully in the managed heap. Not
-    /// IDisposable on purpose: background trace/reassembly threads keep the PeFile alive
-    /// while they read it (an explicit Dispose would race them), and the mapping's
-    /// SafeHandles release the OS handle when the PeFile is finally collected.
+    /// reads small slices, so a large target needn't sit fully in the managed heap.
+    /// The owning ripping session disposes the mapping after all work using it completes.
     /// </summary>
     public static PeFile Load(string path)
     {
         long length = new FileInfo(path).Length;
         if (length < 0x40) throw new PeException("File too small to be a PE image.");
+        if (length > int.MaxValue)
+            throw new PeException("PE images larger than 2 GiB are not supported.");
 
         // Share read/write/delete so we don't lock the target while it's open.
         var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
             FileShare.ReadWrite | FileShare.Delete);
-        var mmf = MemoryMappedFile.CreateFromFile(stream, mapName: null, capacity: 0,
-            MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: false);
-        var view = mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
-        return new PeFile(mmf, view, (int)Math.Min(length, int.MaxValue));
+        MemoryMappedFile? mmf = null;
+        MemoryMappedViewAccessor? view = null;
+        try
+        {
+            mmf = MemoryMappedFile.CreateFromFile(stream, mapName: null, capacity: 0,
+                MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: false);
+            view = mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+            return new PeFile(mmf, view, checked((int)length));
+        }
+        catch
+        {
+            view?.Dispose();
+            if (mmf is not null) mmf.Dispose();
+            else stream.Dispose();
+            throw;
+        }
     }
 
     /// <summary>File length in bytes.</summary>
@@ -117,32 +131,66 @@ public sealed class PeFile
         return null;
     }
 
-    public PeSection? FindSectionByVa(ulong va) => FindSectionByRva(VaToRva(va));
+    public PeSection? FindSectionByVa(ulong va) =>
+        TryVaToRva(va, out uint rva) ? FindSectionByRva(rva) : null;
 
     // ---- address translation ----
     public int RvaToOffset(uint rva)
     {
         if (rva < SizeOfHeaders)
-            return (int)rva;
+            return rva < _length ? (int)rva : -1;
         var s = FindSectionByRva(rva);
-        if (s is null) return -1;
-        return (int)(rva - s.VirtualAddress + s.PointerToRawData);
+        if (s is null || !s.ContainsFileBackedRva(rva)) return -1;
+        ulong offset = (ulong)s.PointerToRawData + (rva - s.VirtualAddress);
+        return offset < (ulong)_length ? (int)offset : -1;
     }
 
-    public uint VaToRva(ulong va) => (uint)(va - ImageBase);
-    public ulong RvaToVa(uint rva) => ImageBase + rva;
-    public int VaToOffset(ulong va) => RvaToOffset(VaToRva(va));
+    public bool TryVaToRva(ulong va, out uint rva)
+    {
+        if (va < ImageBase || va - ImageBase > uint.MaxValue)
+        {
+            rva = 0;
+            return false;
+        }
+        rva = (uint)(va - ImageBase);
+        return true;
+    }
+
+    public uint VaToRva(ulong va) =>
+        TryVaToRva(va, out uint rva)
+            ? rva
+            : throw new ArgumentOutOfRangeException(nameof(va), "VA is outside the image's 32-bit RVA range.");
+
+    public ulong RvaToVa(uint rva) => checked(ImageBase + rva);
+    public int VaToOffset(ulong va) => TryVaToRva(va, out uint rva) ? RvaToOffset(rva) : -1;
+
+    /// <summary>True if the VA belongs to the image's headers or virtual section layout,
+    /// including zero-filled section tails that have no backing file bytes.</summary>
+    public bool IsImageVa(ulong va)
+    {
+        if (!TryVaToRva(va, out uint rva)) return false;
+        return rva < SizeOfHeaders || FindSectionByRva(rva) is not null;
+    }
+
+    /// <summary>True if a byte range fits wholly within one virtual image region.</summary>
+    public bool IsImageRangeVa(ulong va, int count)
+    {
+        if (count < 0 || !TryVaToRva(va, out uint rva)) return false;
+        if (count == 0) return IsImageVa(va);
+        if (rva < SizeOfHeaders)
+            return (ulong)rva + (uint)count <= SizeOfHeaders;
+        PeSection? section = FindSectionByRva(rva);
+        if (section is null) return false;
+        ulong delta = rva - section.VirtualAddress;
+        ulong span = Math.Max(section.VirtualSize, section.SizeOfRawData);
+        return delta + (uint)count <= span;
+    }
 
     /// <summary>True if the VA maps to bytes that actually exist in the file image.</summary>
     public bool IsMappedVa(ulong va)
     {
-        if (va < ImageBase) return false;
-        // Guard the VA->RVA narrowing: a sign-extended negative immediate (e.g. cmp rcx,
-        // 0FFFFFFFF80000000h) is not a pointer, but va - ImageBase would wrap through the
-        // (uint) cast in VaToRva to a small RVA and look "mapped". Reject anything more than
-        // 4 GiB above the image base so such constants aren't misclassified as data refs.
-        if (va - ImageBase > uint.MaxValue) return false;
-        int off = VaToOffset(va);
+        if (!TryVaToRva(va, out uint rva)) return false;
+        int off = RvaToOffset(rva);
         return off >= 0 && off < _length;
     }
 
@@ -155,6 +203,9 @@ public sealed class PeFile
     // ---- byte / string helpers ----
     public byte[] ReadBytes(int offset, int count)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (offset < 0 || count < 0 || (long)offset + count > _length)
+            throw new ArgumentOutOfRangeException(nameof(count), "Requested bytes are outside the file image.");
         var b = new byte[count];
         if (count > 0) _view.ReadArray(offset, b, 0, count);
         return b;
@@ -163,33 +214,67 @@ public sealed class PeFile
     /// <summary>Read up to <paramref name="count"/> bytes at a VA, clamped to the image.</summary>
     public byte[] ReadBytesAtVa(ulong va, int count)
     {
-        int off = VaToOffset(va);
+        if (count <= 0 || !TryVaToRva(va, out uint rva)) return [];
+        int off = RvaToOffset(rva);
         if (off < 0) return [];
-        count = Math.Clamp(count, 0, _length - off);
-        return ReadBytes(off, count);
+
+        int available;
+        if (rva < SizeOfHeaders)
+        {
+            available = (int)Math.Min((ulong)(_length - off), SizeOfHeaders - rva);
+        }
+        else
+        {
+            PeSection? section = FindSectionByRva(rva);
+            if (section is null || !section.ContainsFileBackedRva(rva)) return [];
+            available = (int)Math.Min((ulong)(_length - off),
+                section.SizeOfRawData - (rva - section.VirtualAddress));
+        }
+        return ReadBytes(off, Math.Min(count, available));
     }
 
     public uint ReadU32AtVa(ulong va)
     {
-        int off = VaToOffset(va);
-        if (off < 0 || off + 4 > _length) return 0;
-        return ReadU32(off);
+        return TryReadU32AtVa(va, out uint value) ? value : 0;
     }
 
     public ulong ReadU64AtVa(ulong va)
     {
-        int off = VaToOffset(va);
-        if (off < 0 || off + 8 > _length) return 0;
-        return ReadU64(off);
+        return TryReadU64AtVa(va, out ulong value) ? value : 0;
+    }
+
+    public bool TryReadU32AtVa(ulong va, out uint value)
+    {
+        byte[] bytes = ReadBytesAtVa(va, sizeof(uint));
+        if (bytes.Length != sizeof(uint))
+        {
+            value = 0;
+            return false;
+        }
+        value = BinaryPrimitives.ReadUInt32LittleEndian(bytes);
+        return true;
+    }
+
+    public bool TryReadU64AtVa(ulong va, out ulong value)
+    {
+        byte[] bytes = ReadBytesAtVa(va, sizeof(ulong));
+        if (bytes.Length != sizeof(ulong))
+        {
+            value = 0;
+            return false;
+        }
+        value = BinaryPrimitives.ReadUInt64LittleEndian(bytes);
+        return true;
     }
 
     public string ReadAsciiZ(int offset, int max = 1024)
     {
+        if (max < 0) throw new ArgumentOutOfRangeException(nameof(max));
         if (offset < 0 || offset >= _length) return string.Empty;
-        int count = Math.Min(_length, offset + max) - offset;
+        int count = (int)(Math.Min((long)_length, (long)offset + max) - offset);
         var buf = ReadBytes(offset, count);
         int end = Array.IndexOf(buf, (byte)0);
-        return Encoding.ASCII.GetString(buf, 0, end < 0 ? count : end);
+        return Encoding.Latin1.GetString(buf, 0, end < 0 ? count : end);
     }
 
     public string ReadAsciiZAtVa(ulong va, int max = 1024) => ReadAsciiZ(VaToOffset(va), max);
@@ -206,13 +291,46 @@ public sealed class PeFile
     {
         if (_length < 0x40 || _view.ReadByte(0) != (byte)'M' || _view.ReadByte(1) != (byte)'Z')
             throw new PeException("Not a valid MZ/DOS image.");
-        if (PeHeaderOffset <= 0 || PeHeaderOffset + 0x100 > _length)
+        if (PeHeaderOffset <= 0 || (long)PeHeaderOffset + 24 > _length)
             throw new PeException("Invalid PE header offset.");
         if (ReadU32(PeHeaderOffset) != 0x00004550)
             throw new PeException("Missing 'PE\\0\\0' signature; not a valid PE file.");
+        if ((long)OptionalHeaderOffset + 2 > _length)
+            throw new PeException("Optional header is missing.");
         ushort magic = OptionalMagic;
         if (magic != 0x10B && magic != 0x20B)
             throw new PeException($"Unsupported optional header magic 0x{magic:X}.");
+
+        int minimumOptionalSize = magic == 0x20B ? 112 : 96;
+        if (SizeOfOptionalHeader < minimumOptionalSize ||
+            (long)OptionalHeaderOffset + SizeOfOptionalHeader > _length)
+            throw new PeException("Optional header is truncated.");
+
+        uint availableDirectories = (uint)(SizeOfOptionalHeader - minimumOptionalSize) / 8;
+        if (NumberOfRvaAndSizes > availableDirectories)
+            throw new PeException("Data-directory table is truncated.");
+
+        long sectionTableEnd = (long)SectionTableOffset + (long)NumberOfSections * PeSection.Size;
+        if (sectionTableEnd > _length)
+            throw new PeException("Section table is truncated.");
+        if (SizeOfHeaders > _length)
+            throw new PeException("Declared PE headers extend beyond the file.");
+
+        foreach (var section in Sections)
+        {
+            ulong rawEnd = (ulong)section.PointerToRawData + section.SizeOfRawData;
+            if (section.SizeOfRawData > 0 && rawEnd > (ulong)_length)
+                throw new PeException($"Section '{section.Name}' raw data extends beyond the file.");
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _view.Dispose();
+        _mmf.Dispose();
+        GC.SuppressFinalize(this);
     }
 }
 

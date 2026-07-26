@@ -42,15 +42,15 @@ public sealed class ImportTable
     /// <summary>Walk IMAGE_IMPORT_DESCRIPTORs (20 bytes each, zero-terminated).</summary>
     private static void ParseStandard(PeFile pe, List<ImportedFunction> sink)
     {
-        var (dirRva, _) = pe.GetDataDirectory(DataDirectoryIndex.Import);
-        if (dirRva == 0) return;
+        var (dirRva, dirSize) = pe.GetDataDirectory(DataDirectoryIndex.Import);
+        if (dirRva == 0 || dirSize < 20) return;
         int descOff = pe.RvaToOffset(dirRva);
         if (descOff < 0) return;
 
-        for (int d = 0; ; d++)
+        long descriptorEnd = Math.Min((long)pe.Length, (long)descOff + dirSize);
+        for (long bLong = descOff; bLong + 20 <= descriptorEnd; bLong += 20)
         {
-            int b = descOff + d * 20;
-            if (b + 20 > pe.Length) break;
+            int b = (int)bLong;
 
             uint originalFirstThunk = pe.ReadU32(b + 0);
             uint nameRva = pe.ReadU32(b + 12);
@@ -71,15 +71,15 @@ public sealed class ImportTable
     /// </summary>
     private static void ParseDelay(PeFile pe, List<ImportedFunction> sink)
     {
-        var (dirRva, _) = pe.GetDataDirectory(DataDirectoryIndex.DelayImport);
-        if (dirRva == 0) return;
+        var (dirRva, dirSize) = pe.GetDataDirectory(DataDirectoryIndex.DelayImport);
+        if (dirRva == 0 || dirSize < 32) return;
         int descOff = pe.RvaToOffset(dirRva);
         if (descOff < 0) return;
 
-        for (int d = 0; ; d++)
+        long descriptorEnd = Math.Min((long)pe.Length, (long)descOff + dirSize);
+        for (long bLong = descOff; bLong + 32 <= descriptorEnd; bLong += 32)
         {
-            int b = descOff + d * 32;
-            if (b + 32 > pe.Length) break;
+            int b = (int)bLong;
 
             uint attributes = pe.ReadU32(b + 0);
             uint nameField = pe.ReadU32(b + 4);   // DllNameRVA
@@ -90,13 +90,24 @@ public sealed class ImportTable
             // Modern linkers set attribute bit 0 (dlattrRva): fields are RVAs.
             // Legacy VC6-era descriptors store absolute VAs instead.
             bool rvaBased = (attributes & 1) != 0;
-            uint nameRva = rvaBased ? nameField : pe.VaToRva(nameField);
-            uint iatRva = rvaBased ? iatField : pe.VaToRva(iatField);
-            uint intRva = rvaBased ? intField : pe.VaToRva(intField);
+            if (!TryFieldRva(pe, nameField, rvaBased, out uint nameRva) ||
+                !TryFieldRva(pe, iatField, rvaBased, out uint iatRva) ||
+                !TryFieldRva(pe, intField, rvaBased, out uint intRva))
+                continue;
 
             string dll = nameRva != 0 ? pe.ReadAsciiZ(pe.RvaToOffset(nameRva)) : "?";
             ReadThunks(pe, dll, intRva, iatRva, sink);
         }
+    }
+
+    private static bool TryFieldRva(PeFile pe, uint field, bool rvaBased, out uint rva)
+    {
+        if (rvaBased || field == 0)
+        {
+            rva = field;
+            return true;
+        }
+        return pe.TryVaToRva(field, out rva);
     }
 
     /// <summary>
@@ -106,20 +117,23 @@ public sealed class ImportTable
     /// </summary>
     private static void ReadThunks(PeFile pe, string dll, uint nameThunkRva, uint iatRva, List<ImportedFunction> sink)
     {
+        if (nameThunkRva == 0 || iatRva == 0) return;
         int intOff = pe.RvaToOffset(nameThunkRva);
         if (intOff < 0) return;
 
         int ptr = pe.PointerSize;
         ulong ordinalFlag = pe.Is64Bit ? 0x8000_0000_0000_0000UL : 0x8000_0000UL;
 
-        for (int i = 0; ; i++)
+        for (long i = 0, thunkOffset = intOff; thunkOffset + ptr <= pe.Length;
+             i++, thunkOffset += ptr)
         {
-            int thunkOff = intOff + i * ptr;
-            if (thunkOff + ptr > pe.Length) break;
+            int thunkOff = (int)thunkOffset;
             ulong entry = pe.Is64Bit ? pe.ReadU64(thunkOff) : pe.ReadU32(thunkOff);
             if (entry == 0) break;
 
-            ulong iatVa = pe.RvaToVa(iatRva) + (ulong)(i * ptr);
+            ulong slotRva = (ulong)iatRva + (ulong)i * (uint)ptr;
+            if (slotRva > uint.MaxValue) break;
+            ulong iatVa = pe.RvaToVa((uint)slotRva);
             string fn;
             if ((entry & ordinalFlag) != 0)
             {
@@ -127,6 +141,7 @@ public sealed class ImportTable
             }
             else
             {
+                if (entry > uint.MaxValue) break;
                 int byNameOff = pe.RvaToOffset((uint)entry);
                 fn = byNameOff >= 0 ? pe.ReadAsciiZ(byNameOff + 2) : $"sub_{entry:X}";
                 if (string.IsNullOrEmpty(fn)) fn = $"sub_{entry:X}";

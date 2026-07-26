@@ -49,11 +49,17 @@ public partial class MainWindow : Window
     private bool _retracePending;
     private ulong? _retraceKeepSite;
     private int _traceCount;
+    private long _sessionGeneration;
+    private int _sessionReadOperations;
+    private bool _closing;
 
     private RipSession? _session;
     private RipResult? _rip;
     private Dictionary<ulong, RippedInstruction> _instrByVa = [];
     private bool _suppressKindEvent;
+    private readonly Dictionary<ulong, string> _dataSearchText = [];
+    private DispatcherTimer? _disasmFilterTimer;
+    private DispatcherTimer? _dataFilterTimer;
 
     // Disassembly navigation: VA -> the line to scroll to, reverse xrefs (target -> sources),
     // and a back/forward history of visited VAs.
@@ -79,6 +85,19 @@ public partial class MainWindow : Window
         // A filtered view over the data refs, driven by the Filter box.
         _dataRefsView = CollectionViewSource.GetDefaultView(_dataRefs);
         _dataRefsView.Filter = DataRefFilter;
+
+        _disasmFilterTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _disasmFilterTimer.Tick += (_, _) =>
+        {
+            _disasmFilterTimer.Stop();
+            _disasmView?.Refresh();
+        };
+        _dataFilterTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _dataFilterTimer.Tick += (_, _) =>
+        {
+            _dataFilterTimer.Stop();
+            _dataRefsView.Refresh();
+        };
     }
 
     private readonly ICollectionView _dataRefsView;
@@ -88,9 +107,17 @@ public partial class MainWindow : Window
     // trace, so the view is (re)acquired and re-filtered in RenderDisassembly each time.
     private ICollectionView? _disasmView;
 
-    private void OnDataSearchChanged(object sender, TextChangedEventArgs e) => _dataRefsView?.Refresh();
+    private void OnDataSearchChanged(object sender, TextChangedEventArgs e)
+    {
+        _dataFilterTimer?.Stop();
+        _dataFilterTimer?.Start();
+    }
 
-    private void OnDisasmFilterChanged(object sender, TextChangedEventArgs e) => _disasmView?.Refresh();
+    private void OnDisasmFilterChanged(object sender, TextChangedEventArgs e)
+    {
+        _disasmFilterTimer?.Stop();
+        _disasmFilterTimer?.Start();
+    }
 
     /// <summary>The All-terms (AND/OR) toggle changed — re-apply the filter under the new mode.</summary>
     private void OnDisasmFilterModeChanged(object sender, RoutedEventArgs e) => _disasmView?.Refresh();
@@ -105,7 +132,11 @@ public partial class MainWindow : Window
     /// </summary>
     private void ClearDisasmFilterForNav()
     {
-        if (DisasmFilterBox.Text.Length != 0) DisasmFilterBox.Clear();
+        if (DisasmFilterBox.Text.Length == 0) return;
+        _disasmFilterTimer?.Stop();
+        DisasmFilterBox.Clear();
+        _disasmFilterTimer?.Stop(); // Clear() raises TextChanged and starts it again.
+        _disasmView?.Refresh();
     }
 
     /// <summary>Match a disassembly line against the Filter box. The query is tokenised into
@@ -171,18 +202,15 @@ public partial class MainWindow : Window
         if (q.Length == 0) return true;
         if (item is not DataReference d) return true;
 
-        const StringComparison ic = StringComparison.OrdinalIgnoreCase;
-        if (d.Va.ToString("X").Contains(q, ic)) return true;
-        if (d.Label.Contains(q, ic)) return true;
-        if (d.Kind.ToString().Contains(q, ic)) return true;
-        string s = d.PreviewString(64);
-        if (s.Length > 0 && s.Contains(q, ic)) return true;
-        if (d.Kind == DataRefKind.WideString)
-        {
-            string w = d.PreviewWideString(64);
-            if (w.Length > 0 && w.Contains(q, ic)) return true;
-        }
-        return false;
+        if (!_dataSearchText.TryGetValue(d.Va, out string? search))
+            _dataSearchText[d.Va] = search = BuildDataSearchText(d);
+        return search.Contains(q, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string BuildDataSearchText(DataReference d)
+    {
+        string wide = d.Kind == DataRefKind.WideString ? d.PreviewWideString(64) : "";
+        return $"{d.Va:X}\n{d.Label}\n{d.Kind}\n{d.PreviewString(64)}\n{wide}";
     }
 
     // ---- helpers ----
@@ -213,7 +241,16 @@ public partial class MainWindow : Window
         va = 0;
         if (!TryParseHexNumber(text, out ulong value, out bool forceRva)) return false;
         bool asRva = forceRva || _addrMode == AddrMode.Rva;
-        va = asRva ? (_session?.Pe.ImageBase ?? 0) + value : value;
+        if (!asRva)
+        {
+            va = value;
+            return true;
+        }
+
+        if (_session is null || value > uint.MaxValue ||
+            value > ulong.MaxValue - _session.Pe.ImageBase)
+            return false;
+        va = _session.Pe.ImageBase + value;
         return true;
     }
 
@@ -242,7 +279,11 @@ public partial class MainWindow : Window
         if (!TryParseHexNumber(t, out ulong value, out _)) return;
 
         ulong baseAddr = _session.Pe.ImageBase;
+        if (_addrMode == AddrMode.Rva &&
+            (value > uint.MaxValue || value > ulong.MaxValue - baseAddr))
+            return;
         ulong currentVa = _addrMode == AddrMode.Rva ? baseAddr + value : value;
+        if (newMode == AddrMode.Rva && currentVa < baseAddr) return;
         ulong shown = newMode == AddrMode.Rva ? currentVa - baseAddr : currentVa;
         box.Text = shown.ToString("X");
     }
@@ -258,7 +299,9 @@ public partial class MainWindow : Window
         }
         ulong baseAddr = _session.Pe.ImageBase;
         bool typedAsRva = _addrMode == AddrMode.Rva || StartVaBox.Text.TrimStart().StartsWith('+');
-        StartVaEcho.Text = typedAsRva ? $"-> VA 0x{va:X}" : $"-> RVA 0x{va - baseAddr:X}";
+        StartVaEcho.Text = typedAsRva
+            ? $"-> VA 0x{va:X}"
+            : va >= baseAddr ? $"-> RVA 0x{va - baseAddr:X}" : "-> below image base";
     }
 
     // ---- Step 2: Browse / load ----
@@ -274,7 +317,7 @@ public partial class MainWindow : Window
 
         try
         {
-            _session = RipSession.Load(dlg.FileName);
+            ReplaceSession(RipSession.Load(dlg.FileName), dlg.FileName);
         }
         catch (Exception ex)
         {
@@ -283,7 +326,31 @@ public partial class MainWindow : Window
             return;
         }
 
-        ApplyLoadedSession(dlg.FileName);
+    }
+
+    private void ReplaceSession(RipSession session, string path)
+    {
+        if (_tracing || _sessionReadOperations != 0)
+        {
+            session.Dispose();
+            throw new InvalidOperationException("Wait for the current background operation to finish.");
+        }
+
+        RipSession? previous = _session;
+        _session = session;
+        _sessionGeneration++;
+        try
+        {
+            ApplyLoadedSession(path);
+        }
+        catch
+        {
+            _session = previous;
+            _sessionGeneration++;
+            session.Dispose();
+            throw;
+        }
+        previous?.Dispose();
     }
 
     /// <summary>Wire a freshly loaded <see cref="_session"/> into the UI + message log.</summary>
@@ -298,6 +365,7 @@ public partial class MainWindow : Window
         _dataKindOverrides.Clear(); // classifications belong to the previous file
         _followedCallSites.Clear();
         _symbolRenames.Clear();
+        _dataSearchText.Clear();
         DataSearchBox.Clear();      // filter is per-file
         DisasmFilterBox.Clear();    // (same — the disassembly filter is per-file)
         DisasmFilterAndBox.IsChecked = false; // reset AND/OR mode back to the OR default
@@ -338,20 +406,43 @@ public partial class MainWindow : Window
         bool wide = false, bool cexport = false, bool dataSearch = false, bool verify = false,
         bool disasmFilter = false, bool disasmNav = false)
     {
-        try { _session = RipSession.Load(path); }
+        RipSession demoSession;
+        try
+        {
+            demoSession = RipSession.Load(path);
+            ReplaceSession(demoSession, path);
+        }
         catch (Exception ex) { Log($"demo load failed: {ex.Message}"); return; }
 
-        ApplyLoadedSession(path);
+        ulong DemoVa(ulong value)
+        {
+            if (!rva) return value;
+            if (value > uint.MaxValue || value > ulong.MaxValue - demoSession.Pe.ImageBase)
+                throw new ArgumentOutOfRangeException(nameof(value), "Demo RVA is outside the image's 32-bit RVA range.");
+            return demoSession.Pe.ImageBase + value;
+        }
+        ulong startVa;
+        List<ulong> endpointVas;
+        try
+        {
+            startVa = DemoVa(startValue);
+            endpointVas = endpoints.Select(DemoVa).ToList();
+        }
+        catch (Exception ex)
+        {
+            Log($"demo address failed: {ex.Message}");
+            return;
+        }
+
         if (rva) RvaModeRadio.IsChecked = true; // flips mode; converts the prefilled entry VA -> RVA
         StartVaBox.Text = startValue.ToString("X"); // interpreted per mode
         _endpoints.Clear();
-        foreach (var ep in endpoints)
-            _endpoints.Add(new Endpoint(rva ? _session.Pe.ImageBase + ep : ep));
+        foreach (ulong va in endpointVas)
+            _endpoints.Add(new Endpoint(va));
 
         // Demo the per-call picker: Selected mode with the first internal call pre-ticked.
-        ulong startVa = rva ? _session.Pe.ImageBase + startValue : startValue;
         SelectedCallRadio.IsChecked = true;
-        var probe = _session.Trace(new RipRequest { StartVa = startVa, CallMode = CallFollowMode.NonRecursive });
+        var probe = demoSession.Trace(new RipRequest { StartVa = startVa, CallMode = CallFollowMode.NonRecursive });
         var firstInternal = probe.CallSites.FirstOrDefault(c => c.IsInternal);
         if (firstInternal is not null) _followedCallSites.Add(firstInternal.SiteVa);
 
@@ -531,6 +622,8 @@ public partial class MainWindow : Window
 
     private void OnAddEndpoint(object sender, RoutedEventArgs e)
     {
+        if (_tracing) return;
+
         if (!TryResolveAddress(EndpointVaBox.Text, out ulong va))
         {
             Log($"! Not a valid hex address: '{EndpointVaBox.Text}'");
@@ -551,6 +644,8 @@ public partial class MainWindow : Window
 
     private void OnRemoveEndpoint(object sender, RoutedEventArgs e)
     {
+        if (_tracing) return;
+
         if (EndpointList.SelectedItem is Endpoint ep) _endpoints.Remove(ep);
     }
 
@@ -558,6 +653,8 @@ public partial class MainWindow : Window
 
     private void OnAddStopAfter(object sender, RoutedEventArgs e)
     {
+        if (_tracing) return;
+
         if (!TryResolveAddress(StopAfterVaBox.Text, out ulong va))
         {
             Log($"! Not a valid hex address: '{StopAfterVaBox.Text}'");
@@ -578,6 +675,8 @@ public partial class MainWindow : Window
 
     private void OnRemoveStopAfter(object sender, RoutedEventArgs e)
     {
+        if (_tracing) return;
+
         if (StopAfterList.SelectedItem is Endpoint ep) _stopAfter.Remove(ep);
     }
 
@@ -596,8 +695,11 @@ public partial class MainWindow : Window
             return null;
         }
 
-        // Instruction cap from the UI; 0 (or unparseable) = no cap.
-        int cap = int.TryParse(MaxInstrBox.Text.Trim(), out var c) && c > 0 ? c : 0;
+        if (!int.TryParse(MaxInstrBox.Text.Trim(), out int cap) || cap < 0)
+        {
+            Log("! Instruction cap must be zero or a positive whole number.");
+            return null;
+        }
 
         var request = new RipRequest
         {
@@ -623,6 +725,9 @@ public partial class MainWindow : Window
         // objects (before RenderDisassembly so labels reflect the chosen kinds).
         foreach (var d in rip.DataReferences)
             if (_dataKindOverrides.TryGetValue(d.Va, out var kind)) d.Kind = kind;
+        _dataSearchText.Clear();
+        foreach (var d in rip.DataReferences)
+            _dataSearchText[d.Va] = BuildDataSearchText(d);
 
         _instrByVa = rip.Instructions.ToDictionary(i => i.Va);
         RenderDisassembly();
@@ -641,11 +746,12 @@ public partial class MainWindow : Window
             LogLine();
         }
 
-        SaveButton.IsEnabled = true;
-        CheckButton.IsEnabled = true;
-        RepointButton.IsEnabled = true;
-        ExportBytesButton.IsEnabled = true;
-        VerifyBytesButton.IsEnabled = true;
+        bool exportable = rip.InstructionCount > 0;
+        SaveButton.IsEnabled = exportable;
+        CheckButton.IsEnabled = exportable;
+        RepointButton.IsEnabled = exportable;
+        ExportBytesButton.IsEnabled = exportable;
+        VerifyBytesButton.IsEnabled = exportable;
     }
 
     /// <summary>Synchronous trace — live re-traces, project restore, demo. No cancellation.</summary>
@@ -666,20 +772,28 @@ public partial class MainWindow : Window
         if (request is null) return;
 
         _traceCts = new CancellationTokenSource();
-        var token = _traceCts.Token;
+        var cts = _traceCts;
+        var token = cts.Token;
         var session = _session;
+        long generation = _sessionGeneration;
         SetTracing(true);
         try
         {
             var rip = await Task.Run(() => session.Trace(request, token));
+            if (_closing || generation != _sessionGeneration || !ReferenceEquals(session, _session))
+                return;
             ProcessTraceResult(rip, verbose: true); // partial result if it was stopped
         }
-        catch (Exception ex) { Log($"! Trace failed: {ex.Message}"); }
+        catch (Exception ex)
+        {
+            if (!_closing) Log($"! Trace failed: {ex.Message}");
+        }
         finally
         {
             SetTracing(false);
-            _traceCts.Dispose();
-            _traceCts = null;
+            cts.Dispose();
+            if (ReferenceEquals(_traceCts, cts)) _traceCts = null;
+            TryDisposeSessionOnClose();
         }
     }
 
@@ -701,6 +815,58 @@ public partial class MainWindow : Window
         _tracing = tracing;
         TraceButton.IsEnabled = !tracing;
         StopButton.IsEnabled = tracing;
+        StartVaBox.IsReadOnly = tracing;
+        IdentifierBox.IsReadOnly = tracing;
+        MaxInstrBox.IsReadOnly = tracing;
+        EndpointVaBox.IsReadOnly = tracing;
+        StopAfterVaBox.IsReadOnly = tracing;
+        VaModeRadio.IsEnabled = !tracing;
+        RvaModeRadio.IsEnabled = !tracing;
+        RecursiveRadio.IsEnabled = !tracing;
+        NonRecursiveRadio.IsEnabled = !tracing;
+        SelectedCallRadio.IsEnabled = !tracing;
+        ResetStartButton.IsEnabled = !tracing && _session?.HasEntryPoint == true;
+        AddEndpointButton.IsEnabled = !tracing;
+        RemoveEndpointButton.IsEnabled = !tracing;
+        AddStopAfterButton.IsEnabled = !tracing;
+        RemoveStopAfterButton.IsEnabled = !tracing;
+        CallsGroup.IsEnabled = !tracing;
+        SaveProjectButton.IsEnabled = !tracing && _session is not null;
+        bool exportable = !tracing && _rip is { InstructionCount: > 0 };
+        SaveButton.IsEnabled = exportable;
+        CheckButton.IsEnabled = exportable;
+        RepointButton.IsEnabled = exportable;
+        ExportBytesButton.IsEnabled = exportable;
+        VerifyBytesButton.IsEnabled = exportable;
+        UpdateSessionSwitchControls();
+    }
+
+    private void BeginSessionRead()
+    {
+        _sessionReadOperations++;
+        UpdateSessionSwitchControls();
+    }
+
+    private void EndSessionRead()
+    {
+        if (_sessionReadOperations > 0) _sessionReadOperations--;
+        UpdateSessionSwitchControls();
+        TryDisposeSessionOnClose();
+    }
+
+    private void UpdateSessionSwitchControls()
+    {
+        bool canSwitch = !_closing && !_tracing && _sessionReadOperations == 0;
+        BrowseButton.IsEnabled = canSwitch;
+        OpenProjectButton.IsEnabled = canSwitch;
+    }
+
+    private void TryDisposeSessionOnClose()
+    {
+        if (!_closing || _tracing || _sessionReadOperations != 0) return;
+        RipSession? session = _session;
+        _session = null;
+        session?.Dispose();
     }
 
     /// <summary>
@@ -721,6 +887,7 @@ public partial class MainWindow : Window
             _retracePending = false; // allow toggles made after this point to queue afresh
             ulong? keep = _retraceKeepSite;
             _retraceKeepSite = null;
+            if (_tracing || _closing) return;
             if (RunTrace(verbose: false) && keep is ulong site) ScrollCallIntoView(site);
         }, DispatcherPriority.Background);
     }
@@ -861,7 +1028,8 @@ public partial class MainWindow : Window
         bool found = false;
         foreach (ulong k in _instrByVa.Keys)
             if (k <= va && (!found || k > best)) { best = k; found = true; }
-        return found ? best : va;
+        if (!found || !_instrByVa.TryGetValue(best, out var instruction)) return va;
+        return va - best < (ulong)instruction.Bytes.Length ? best : va;
     }
 
     private void OnDisasmContextMenuOpening(object sender, ContextMenuEventArgs e)
@@ -1046,7 +1214,9 @@ public partial class MainWindow : Window
             _ => DataRefKind.Bytes,
         };
         _dataKindOverrides[dr.Va] = dr.Kind; // remember across re-traces
+        _dataSearchText[dr.Va] = BuildDataSearchText(dr);
         DataRefList.Items.Refresh();
+        _dataRefsView.Refresh();
     }
 
     private void OnProcessDataRefs(object sender, RoutedEventArgs e)
@@ -1129,11 +1299,24 @@ public partial class MainWindow : Window
         var session = _session;
         var rip = _rip;
 
+        BeginSessionRead();
         VerifyBytesButton.IsEnabled = false;
         Log("Verifying round-trip byte-identity (re-encoding each instruction)...");
-        try { ReportRoundTrip(await Task.Run(() => session.VerifyRoundTrip(rip))); }
-        catch (Exception ex) { Log($"! Round-trip verify failed: {ex.Message}"); }
-        finally { VerifyBytesButton.IsEnabled = _rip is not null; }
+        try
+        {
+            var result = await Task.Run(() => session.VerifyRoundTrip(rip));
+            if (!_closing && ReferenceEquals(session, _session) && ReferenceEquals(rip, _rip))
+                ReportRoundTrip(result);
+        }
+        catch (Exception ex)
+        {
+            if (!_closing) Log($"! Round-trip verify failed: {ex.Message}");
+        }
+        finally
+        {
+            EndSessionRead();
+            VerifyBytesButton.IsEnabled = !_closing && !_tracing && _rip is { InstructionCount: > 0 };
+        }
     }
 
     private void ReportRoundTrip(RoundTripResult r)
@@ -1165,20 +1348,23 @@ public partial class MainWindow : Window
         var session = _session;
         var rip = _rip;
 
+        BeginSessionRead();
         CheckButton.IsEnabled = false;
         Log($"Assembling the rip with {(session.Is64Bit ? "ml64" : "ml")} to verify it reassembles...");
         try
         {
             var result = await Task.Run(() => session.CheckReassembly(rip));
-            ReportReassembly(result);
+            if (!_closing && ReferenceEquals(session, _session) && ReferenceEquals(rip, _rip))
+                ReportReassembly(result);
         }
         catch (Exception ex)
         {
-            Log($"! Reassembly check failed: {ex.Message}");
+            if (!_closing) Log($"! Reassembly check failed: {ex.Message}");
         }
         finally
         {
-            CheckButton.IsEnabled = _rip is not null;
+            EndSessionRead();
+            CheckButton.IsEnabled = !_closing && !_tracing && _rip is { InstructionCount: > 0 };
         }
     }
 
@@ -1233,11 +1419,11 @@ public partial class MainWindow : Window
         var dlg = new RepointWindow(externals, imports, _symbolRenames) { Owner = this };
         if (dlg.ShowDialog() != true) return;
 
-        _symbolRenames.Clear();
         foreach (var entry in dlg.Entries)
         {
             string name = (entry.RepointTo ?? "").Trim();
             if (name.Length > 0) _symbolRenames[entry.Va] = name;
+            else _symbolRenames.Remove(entry.Va);
         }
         Log($"Repointed {_symbolRenames.Count} external symbol(s); re-tracing.");
         RunTrace(verbose: false);
@@ -1290,21 +1476,24 @@ public partial class MainWindow : Window
         };
         if (dlg.ShowDialog(this) != true) return;
 
-        RipProject project;
-        try { project = RipProjectStore.Load(dlg.FileName); }
+        try
+        {
+            ApplyProject(RipProjectStore.Load(dlg.FileName), dlg.FileName);
+        }
         catch (Exception ex)
         {
             MessageBox.Show(this, ex.Message, "Could not open project",
                 MessageBoxButton.OK, MessageBoxImage.Error);
-            return;
         }
-        ApplyProject(project, dlg.FileName);
     }
 
     /// <summary>Snapshot the current UI/session state into a serialisable project.</summary>
     private RipProject CaptureProject()
     {
-        ulong startVa = TryResolveAddress(StartVaBox.Text, out var v) ? v : 0;
+        if (!TryResolveAddress(StartVaBox.Text, out ulong startVa))
+            throw new InvalidDataException($"Start address '{StartVaBox.Text}' is not valid.");
+        if (!int.TryParse(MaxInstrBox.Text.Trim(), out int maxInstructions) || maxInstructions < 0)
+            throw new InvalidDataException("Instruction cap must be zero or a positive whole number.");
         return new RipProject
         {
             SourcePath = _session!.SourcePath,
@@ -1312,7 +1501,7 @@ public partial class MainWindow : Window
             Identifier = string.IsNullOrWhiteSpace(IdentifierBox.Text) ? "Keygen" : IdentifierBox.Text.Trim(),
             AddrMode = _addrMode.ToString(),
             CallMode = _callMode.ToString(),
-            MaxInstructions = int.TryParse(MaxInstrBox.Text.Trim(), out var mc) && mc > 0 ? mc : 0,
+            MaxInstructions = maxInstructions,
             Endpoints = _endpoints.Select(ep => ep.Va.ToString("X")).ToList(),
             StopAfter = _stopAfter.Select(s => s.Va.ToString("X")).ToList(),
             FollowedCallSites = _followedCallSites.OrderBy(x => x).Select(x => x.ToString("X")).ToList(),
@@ -1326,25 +1515,47 @@ public partial class MainWindow : Window
     /// <summary>Load a project's source file and restore every choice, then re-trace.</summary>
     private void ApplyProject(RipProject project, string projectPath)
     {
+        RipProjectStore.Validate(project);
+        var addressMode = Enum.Parse<AddrMode>(project.AddrMode, ignoreCase: true);
+        var callMode = Enum.Parse<CallFollowMode>(project.CallMode, ignoreCase: true);
+        ulong startVa = RipProjectStore.ParseHexAddress(project.Start, "start address");
+        var endpoints = project.Endpoints
+            .Select(x => RipProjectStore.ParseHexAddress(x, "endpoint")).ToList();
+        var stopAfter = project.StopAfter
+            .Select(x => RipProjectStore.ParseHexAddress(x, "stop-after address")).ToList();
+        var followedCalls = project.FollowedCallSites
+            .Select(x => RipProjectStore.ParseHexAddress(x, "followed call site")).ToList();
+        var dataKinds = project.DataKinds
+            .Select(x => (Va: RipProjectStore.ParseHexAddress(x.Va, "data classification address"), x.Kind))
+            .ToList();
+        var renames = project.Renames
+            .Select(x => (Va: RipProjectStore.ParseHexAddress(x.Va, "symbol rename address"), x.Name))
+            .ToList();
+
         RipSession session;
-        try { session = RipSession.Load(project.SourcePath); }
+        try
+        {
+            session = RipSession.Load(project.SourcePath);
+        }
         catch (Exception ex)
         {
-            MessageBox.Show(this,
-                $"Could not load the project's source file:\n{project.SourcePath}\n\n{ex.Message}",
-                "Open project", MessageBoxButton.OK, MessageBoxImage.Error);
-            return;
+            throw new InvalidDataException(
+                $"Could not load the project's source file:\n{project.SourcePath}\n\n{ex.Message}", ex);
         }
-
-        _session = session;
-        ApplyLoadedSession(project.SourcePath); // resets disasm/data/overrides + prefills the entry point
+        if (addressMode == AddrMode.Rva && startVa < session.Pe.ImageBase)
+        {
+            session.Dispose();
+            throw new InvalidDataException(
+                $"Project start VA 0x{startVa:X} is below image base 0x{session.Pe.ImageBase:X}.");
+        }
+        ReplaceSession(session, project.SourcePath);
 
         // Set the backing field BEFORE the radio so the Checked handler sees no change and
         // no-ops (otherwise it would convert the address boxes / re-seed the follow set).
-        _addrMode = Enum.TryParse<AddrMode>(project.AddrMode, out var am) ? am : AddrMode.Va;
+        _addrMode = addressMode;
         (_addrMode == AddrMode.Rva ? RvaModeRadio : VaModeRadio).IsChecked = true;
 
-        _callMode = Enum.TryParse<CallFollowMode>(project.CallMode, out var cm) ? cm : CallFollowMode.Recursive;
+        _callMode = callMode;
         (_callMode switch
         {
             CallFollowMode.NonRecursive => NonRecursiveRadio,
@@ -1356,22 +1567,21 @@ public partial class MainWindow : Window
         MaxInstrBox.Text = project.MaxInstructions.ToString();
 
         _endpoints.Clear();
-        foreach (var ep in project.Endpoints) _endpoints.Add(new Endpoint(ParseHexVa(ep)));
+        foreach (ulong ep in endpoints) _endpoints.Add(new Endpoint(ep));
 
         _stopAfter.Clear();
-        foreach (var s in project.StopAfter) _stopAfter.Add(new Endpoint(ParseHexVa(s)));
+        foreach (ulong va in stopAfter) _stopAfter.Add(new Endpoint(va));
 
         _followedCallSites.Clear();
-        foreach (var s in project.FollowedCallSites) _followedCallSites.Add(ParseHexVa(s));
+        foreach (ulong va in followedCalls) _followedCallSites.Add(va);
 
         _dataKindOverrides.Clear();
-        foreach (var dk in project.DataKinds) _dataKindOverrides[ParseHexVa(dk.Va)] = dk.Kind;
+        foreach (var (va, kind) in dataKinds) _dataKindOverrides[va] = kind;
 
         _symbolRenames.Clear();
-        foreach (var r in project.Renames) _symbolRenames[ParseHexVa(r.Va)] = r.Name;
+        foreach (var (va, name) in renames) _symbolRenames[va] = name;
 
-        ulong startVa = ParseHexVa(project.Start);
-        StartVaBox.Text = (_addrMode == AddrMode.Rva ? startVa - _session.Pe.ImageBase : startVa).ToString("X");
+        StartVaBox.Text = (_addrMode == AddrMode.Rva ? startVa - session.Pe.ImageBase : startVa).ToString("X");
         UpdateStartEcho();
 
         Log($"Opened project {Path.GetFileName(projectPath)} " +
@@ -1379,17 +1589,20 @@ public partial class MainWindow : Window
         if (RunTrace(verbose: true)) Log("Project restored.");
     }
 
-    private static ulong ParseHexVa(string hex)
-    {
-        string t = (hex ?? "").Trim();
-        if (t.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) t = t[2..];
-        return ulong.TryParse(t, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var v) ? v : 0;
-    }
-
     /// <summary>Debug entry used by <c>--openproj</c>: load a .rsproj and restore it.</summary>
     public void OpenProjectFromPath(string path)
     {
         try { ApplyProject(RipProjectStore.Load(path), path); }
         catch (Exception ex) { Log($"! Open project failed: {ex.Message}"); }
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _closing = true;
+        _traceCts?.Cancel();
+        _disasmFilterTimer?.Stop();
+        _dataFilterTimer?.Stop();
+        TryDisposeSessionOnClose();
+        base.OnClosed(e);
     }
 }

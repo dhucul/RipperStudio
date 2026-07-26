@@ -6,7 +6,7 @@ namespace RipperStudio.Core.Ripping;
 /// Top-level entry point: load a target, report on it, run rips, export asm.
 /// One instance per loaded file — the WPF UI and the smoke tool both drive this.
 /// </summary>
-public sealed class RipSession
+public sealed class RipSession : IDisposable
 {
     public PeFile Pe { get; }
     public ImportTable Imports { get; }
@@ -25,8 +25,16 @@ public sealed class RipSession
     public static RipSession Load(string path)
     {
         var pe = PeFile.Load(path);
-        var imports = ImportTable.Parse(pe);
-        return new RipSession(path, pe, imports);
+        try
+        {
+            var imports = ImportTable.Parse(pe);
+            return new RipSession(path, pe, imports);
+        }
+        catch
+        {
+            pe.Dispose();
+            throw;
+        }
     }
 
     public int SectionCount => Pe.NumberOfSections;
@@ -63,4 +71,6 @@ public sealed class RipSession
 
     /// <summary>Re-encode every ripped instruction and verify it reproduces the original bytes.</summary>
     public RoundTripResult VerifyRoundTrip(RipResult rip) => RoundTripVerifier.Verify(rip, Pe.Bitness);
+
+    public void Dispose() => Pe.Dispose();
 }

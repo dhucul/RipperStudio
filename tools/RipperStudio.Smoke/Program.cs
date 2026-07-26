@@ -7,14 +7,22 @@ using RipperStudio.Core.Ripping;
 //                                        x64 EXE, x86 DLL and x64 DLL and report.
 //   <path> [startVaHex] [endpoints…]  -> detailed single-file rip + .asm dump.
 
-if (args.Length > 0 && args[0] == "--reasm") return RunReasm(args.Skip(1).ToArray());
-if (args.Length > 0 && args[0] == "--proj") return RunProjectTest();
-if (args.Length > 0 && args[0] == "--bytes") return RunBytesTest(args.Skip(1).ToArray());
-if (args.Length > 0 && args[0] == "--ident") return RunIdentTest();
-if (args.Length > 0 && args[0] == "--stop") return RunStopTest();
-if (args.Length > 0 && args[0] == "--mem") return RunMemTest(args.Skip(1).ToArray());
-if (args.Length > 0 && args[0] == "--roundtrip") return RunRoundTrip(args.Skip(1).ToArray());
-return args.Length == 0 ? RunMatrix() : RunSingle(args);
+try
+{
+    if (args.Length > 0 && args[0] == "--reasm") return RunReasm(args.Skip(1).ToArray());
+    if (args.Length > 0 && args[0] == "--proj") return RunProjectTest();
+    if (args.Length > 0 && args[0] == "--bytes") return RunBytesTest(args.Skip(1).ToArray());
+    if (args.Length > 0 && args[0] == "--ident") return RunIdentTest();
+    if (args.Length > 0 && args[0] == "--stop") return RunStopTest();
+    if (args.Length > 0 && args[0] == "--mem") return RunMemTest(args.Skip(1).ToArray());
+    if (args.Length > 0 && args[0] == "--roundtrip") return RunRoundTrip(args.Skip(1).ToArray());
+    return args.Length == 0 ? RunMatrix() : RunSingle(args);
+}
+catch (Exception ex)
+{
+    Console.Error.WriteLine($"{ex.GetType().Name}: {ex.Message}");
+    return 1;
+}
 
 static int RunMatrix()
 {
@@ -36,7 +44,7 @@ static int RunMatrix()
         if (!File.Exists(path)) { Console.WriteLine($"{want,-8} (missing: {path})"); continue; }
         try
         {
-            var s = RipSession.Load(path);
+            using var s = RipSession.Load(path);
             ulong start = PickStart(s);
             var req = new RipRequest { StartVa = start, Identifier = "Keygen", MaxInstructions = 5000 };
             var rip = s.Trace(req);
@@ -67,11 +75,16 @@ static int RunSingle(string[] args)
     bool nonRecursive = args.Contains("--norec");
     bool noCap = args.Contains("--nocap");
     var pos = args.Where(a => !a.StartsWith("--")).ToArray();
+    if (pos.Length == 0)
+    {
+        Console.Error.WriteLine("Usage: RipperStudio.Smoke <path> [startVaHex] [endpoints...] [--norec] [--nocap]");
+        return 1;
+    }
 
     string target = pos[0];
     if (!File.Exists(target)) { Console.Error.WriteLine($"Target not found: {target}"); return 1; }
 
-    var session = RipSession.Load(target);
+    using var session = RipSession.Load(target);
     Console.WriteLine($"== {target} ==");
     Console.WriteLine(session.LoadReport());
     Console.WriteLine($"EntryPoint: 0x{session.EntryPointVa:X}  ImageBase: 0x{session.Pe.ImageBase:X}");
@@ -127,12 +140,16 @@ static int RunReasm(string[] args)
     string? ml = Reassembler.FindAssembler(x64: false);
     Console.WriteLine($"ml64.exe: {ml64 ?? "(not found)"}");
     Console.WriteLine($"ml.exe  : {ml ?? "(not found)"}");
+    if (args.Length > 0 && !File.Exists(args[0]))
+    {
+        Console.Error.WriteLine($"Target not found: {args[0]}");
+        return 1;
+    }
     if (ml64 is null && ml is null)
     {
         Console.WriteLine("No assembler found; skipping self-test (the UI reports this case gracefully).");
         return 0;
     }
-
     int failures = 0;
     if (ml64 is not null)
     {
@@ -147,7 +164,7 @@ static int RunReasm(string[] args)
 
     if (args.Length > 0 && File.Exists(args[0]))
     {
-        var session = RipSession.Load(args[0]);
+        using var session = RipSession.Load(args[0]);
         ulong start = args.Length > 1 ? ParseHex(args[1]) : PickStart(session);
         var req = new RipRequest { StartVa = start, Identifier = "Keygen", MaxInstructions = 5000 };
         for (int i = 2; i < args.Length; i++) req.Endpoints.Add(new Endpoint(ParseHex(args[i])));
@@ -205,7 +222,7 @@ static int RunRoundTrip(string[] args)
     void Run(string label, string path)
     {
         if (!File.Exists(path)) { Console.WriteLine($"  {label,-8} (missing)"); return; }
-        var s = RipSession.Load(path);
+        using var s = RipSession.Load(path);
         ulong start = PickStart(s);
         var rip = s.Trace(new RipRequest { StartVa = start, Identifier = "Keygen", MaxInstructions = 5000 });
         var r = s.VerifyRoundTrip(rip);
@@ -217,6 +234,11 @@ static int RunRoundTrip(string[] args)
 
     if (args.Length > 0)
     {
+        if (!File.Exists(args[0]))
+        {
+            Console.Error.WriteLine($"Target not found: {args[0]}");
+            return 1;
+        }
         Run(Path.GetFileName(args[0]), args[0]);
     }
     else
@@ -238,12 +260,16 @@ static int RunMemTest(string[] args)
 {
     string target = args.Length > 0 ? args[0]
         : System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "shell32.dll");
-    if (!File.Exists(target)) { Console.WriteLine($"target not found: {target}"); return 0; }
+    if (!File.Exists(target))
+    {
+        Console.Error.WriteLine($"Target not found: {target}");
+        return args.Length > 0 ? 1 : 0;
+    }
 
     long fileSize = new FileInfo(target).Length;
     GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
     long before = GC.GetTotalMemory(true);
-    var s = RipSession.Load(target); // memory-map only, no rip
+    using var s = RipSession.Load(target); // memory-map only, no rip
     long afterLoad = GC.GetTotalMemory(true);
     GC.KeepAlive(s);
 
@@ -262,12 +288,12 @@ static int RunStopTest()
     Console.WriteLine($"== Stop / cancellation: {Path.GetFileName(np)} ==");
     if (!File.Exists(np)) { Console.WriteLine("target not found; skipping"); return 0; }
 
-    var s = RipSession.Load(np);
+    using var s = RipSession.Load(np);
     ulong start = PickStart(s);
     int fails = 0;
     void Check(string name, bool ok) { Console.WriteLine($"  [{(ok ? "PASS" : "FAIL")}] {name}"); if (!ok) fails++; }
 
-    var cts = new System.Threading.CancellationTokenSource();
+    using var cts = new System.Threading.CancellationTokenSource();
     cts.Cancel(); // pre-cancelled: the loop should break on the first check
     var stopped = s.Trace(new RipRequest { StartVa = start, Identifier = "Keygen", MaxInstructions = 0 }, cts.Token);
     Check($"cancelled trace is partial ({stopped.InstructionCount} instr)", stopped.InstructionCount < 100);
@@ -301,19 +327,21 @@ static int RunIdentTest()
     Eq("   ", "Keygen");
     Eq("a.b-c", "a_b_c");
     Eq("café", "caf_");
+    Eq("eax", "_eax");
+    Eq("public", "_public");
 
     // End-to-end against a real image.
     string np = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "notepad.exe");
     if (File.Exists(np))
     {
-        var s = RipSession.Load(np);
+        using var s = RipSession.Load(np);
 
         // C-array name must be ASCII even for a Unicode identifier.
         var ripU = s.Trace(new RipRequest { StartVa = PickStart(s), Identifier = "café", MaxInstructions = 500 });
         string cu = s.ExportCArray(ripU);
-        bool asciiName = cu.Contains("unsigned char caf_[");
+        bool asciiName = cu.Contains("unsigned char rip_caf_[");
         bool allAscii = cu.All(ch => ch <= 0x7F);
-        Console.WriteLine($"  [{(asciiName ? "PASS" : "FAIL")}] C array name: \"café\" -> caf_");
+        Console.WriteLine($"  [{(asciiName ? "PASS" : "FAIL")}] C array name: \"café\" -> rip_caf_");
         Console.WriteLine($"  [{(allAscii ? "PASS" : "FAIL")}] C array is pure ASCII");
         if (!asciiName) fails++;
         if (!allAscii) fails++;
@@ -327,6 +355,12 @@ static int RunIdentTest()
             var r = s.CheckReassembly(rip);
             Console.WriteLine($"  [{(labelled ? "PASS" : "FAIL")}] \"rip me!\" -> public + label \"rip_me_\"");
             Console.WriteLine($"  [{(r.Success ? "PASS" : "FAIL")}] nasty-identifier rip reassembles (exit {r.ExitCode}, {r.ErrorCount} err)");
+            if (!r.Success)
+            {
+                if (r.AsmPath is not null) Console.WriteLine($"        asm kept at {r.AsmPath}");
+                foreach (var diagnostic in r.Diagnostics.Take(8))
+                    Console.WriteLine($"        {diagnostic.Code} line {diagnostic.Line}: {diagnostic.Message}");
+            }
             if (!labelled) fails++;
             if (!r.Success) fails++;
         }
@@ -345,9 +379,13 @@ static int RunBytesTest(string[] args)
     string target = args.Length > 0 ? args[0]
         : System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "notepad.exe");
     Console.WriteLine($"== Byte export: {target} ==");
-    if (!File.Exists(target)) { Console.WriteLine("target not found; skipping"); return 0; }
+    if (!File.Exists(target))
+    {
+        Console.Error.WriteLine($"Target not found: {target}");
+        return args.Length > 0 ? 1 : 0;
+    }
 
-    var session = RipSession.Load(target);
+    using var session = RipSession.Load(target);
     ulong start = args.Length > 1 ? ParseHex(args[1]) : PickStart(session);
     var rip = session.Trace(new RipRequest { StartVa = start, Identifier = "Keygen", MaxInstructions = 5000 });
 
@@ -409,29 +447,35 @@ static int RunProjectTest()
     };
 
     string tmp = Path.Combine(Path.GetTempPath(), "rip_proj_" + Guid.NewGuid().ToString("N")[..8] + ".rsproj");
-    RipProjectStore.Save(tmp, p);
-    var q = RipProjectStore.Load(tmp);
-
     int fails = 0;
     void Check(string name, bool ok) { Console.WriteLine($"  [{(ok ? "PASS" : "FAIL")}] {name}"); if (!ok) fails++; }
-    Check("SourcePath", q.SourcePath == p.SourcePath);
-    Check("Start", q.Start == p.Start);
-    Check("Identifier", q.Identifier == p.Identifier);
-    Check("AddrMode", q.AddrMode == p.AddrMode);
-    Check("CallMode", q.CallMode == p.CallMode);
-    Check("MaxInstructions", q.MaxInstructions == p.MaxInstructions);
-    Check("Endpoints", q.Endpoints.SequenceEqual(p.Endpoints));
-    Check("StopAfter", q.StopAfter.SequenceEqual(p.StopAfter));
-    Check("FollowedCallSites", q.FollowedCallSites.SequenceEqual(p.FollowedCallSites));
-    Check("DataKinds", q.DataKinds.Count == p.DataKinds.Count &&
-        q.DataKinds.Zip(p.DataKinds).All(t => t.First.Va == t.Second.Va && t.First.Kind == t.Second.Kind));
-    Check("Renames", q.Renames.Count == p.Renames.Count &&
-        q.Renames.Zip(p.Renames).All(t => t.First.Va == t.Second.Va && t.First.Name == t.Second.Name));
+    try
+    {
+        RipProjectStore.Save(tmp, p);
+        var q = RipProjectStore.Load(tmp);
 
-    Console.WriteLine();
-    Console.WriteLine($"--- {tmp} ---");
-    Console.WriteLine(File.ReadAllText(tmp));
-    try { File.Delete(tmp); } catch { /* ignore */ }
+        Check("SourcePath", q.SourcePath == p.SourcePath);
+        Check("Start", q.Start == p.Start);
+        Check("Identifier", q.Identifier == p.Identifier);
+        Check("AddrMode", q.AddrMode == p.AddrMode);
+        Check("CallMode", q.CallMode == p.CallMode);
+        Check("MaxInstructions", q.MaxInstructions == p.MaxInstructions);
+        Check("Endpoints", q.Endpoints.SequenceEqual(p.Endpoints));
+        Check("StopAfter", q.StopAfter.SequenceEqual(p.StopAfter));
+        Check("FollowedCallSites", q.FollowedCallSites.SequenceEqual(p.FollowedCallSites));
+        Check("DataKinds", q.DataKinds.Count == p.DataKinds.Count &&
+            q.DataKinds.Zip(p.DataKinds).All(t => t.First.Va == t.Second.Va && t.First.Kind == t.Second.Kind));
+        Check("Renames", q.Renames.Count == p.Renames.Count &&
+            q.Renames.Zip(p.Renames).All(t => t.First.Va == t.Second.Va && t.First.Name == t.Second.Name));
+
+        Console.WriteLine();
+        Console.WriteLine($"--- {tmp} ---");
+        Console.WriteLine(File.ReadAllText(tmp));
+    }
+    finally
+    {
+        try { File.Delete(tmp); } catch { /* cleanup is best-effort */ }
+    }
 
     Console.WriteLine(fails == 0 ? "Project round-trip OK." : $"{fails} field(s) failed.");
     return fails == 0 ? 0 : 1;

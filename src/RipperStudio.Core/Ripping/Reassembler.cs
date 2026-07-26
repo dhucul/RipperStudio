@@ -89,10 +89,12 @@ public static class Reassembler
             if (!p.WaitForExit(timeoutMs))
             {
                 try { p.Kill(entireProcessTree: true); } catch { /* ignore */ }
+                try { p.WaitForExit(5000); } catch { /* process may still be stuck */ }
                 return new ReassemblyResult
                 {
                     AssemblerFound = true, AssemblerPath = ml, AsmPath = asmPath,
-                    Success = false, ExitCode = -1, Output = "Assembler timed out.",
+                    Success = false, ExitCode = -1,
+                    Output = "Assembler timed out.\n" + outSb + errSb,
                 };
             }
             p.WaitForExit(); // let the async output handlers drain
@@ -155,7 +157,9 @@ public static class Reassembler
     private static IEnumerable<string> SafeEnumerate(string dir, string pattern)
     {
         if (!Directory.Exists(dir)) return [];
-        try { return Directory.EnumerateFiles(dir, pattern, SearchOption.AllDirectories); }
+        // Materialise inside the try: Directory.EnumerateFiles is lazy and can otherwise
+        // throw later at the caller's ToList(), outside this guard.
+        try { return Directory.EnumerateFiles(dir, pattern, SearchOption.AllDirectories).ToArray(); }
         catch { return []; }
     }
 
@@ -184,17 +188,33 @@ public static class Reassembler
 
         var psi = new ProcessStartInfo(vswhere)
         {
-            RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
         };
         foreach (var a in new[] { "-products", "*", "-prerelease", "-property", "installationPath", "-utf8" })
             psi.ArgumentList.Add(a);
 
         try
         {
-            using var p = Process.Start(psi)!;
-            string output = p.StandardOutput.ReadToEnd();
-            p.WaitForExit(10000);
-            return output.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            var stdout = new StringBuilder();
+            var stderr = new StringBuilder();
+            using var p = new Process { StartInfo = psi };
+            p.OutputDataReceived += (_, e) => { if (e.Data is not null) stdout.AppendLine(e.Data); };
+            p.ErrorDataReceived += (_, e) => { if (e.Data is not null) stderr.AppendLine(e.Data); };
+            if (!p.Start()) return [];
+            p.BeginOutputReadLine();
+            p.BeginErrorReadLine();
+            if (!p.WaitForExit(10000))
+            {
+                try { p.Kill(entireProcessTree: true); } catch { /* ignore */ }
+                try { p.WaitForExit(5000); } catch { /* process may still be stuck */ }
+                return [];
+            }
+            p.WaitForExit(); // drain async handlers
+            if (p.ExitCode != 0) return [];
+            return stdout.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)
                          .Select(l => l.Trim())
                          .Where(l => l.Length > 0)
                          .ToList();

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -65,6 +66,7 @@ public sealed class SymbolRename
 public static class RipProjectStore
 {
     public const string Extension = ".rsproj";
+    public const int CurrentVersion = 1;
 
     private static readonly JsonSerializerOptions Options = new()
     {
@@ -72,15 +74,90 @@ public static class RipProjectStore
         Converters = { new JsonStringEnumConverter() },
     };
 
-    public static void Save(string path, RipProject project) =>
+    public static void Save(string path, RipProject project)
+    {
+        Validate(project);
         File.WriteAllText(path, JsonSerializer.Serialize(project, Options));
+    }
 
     public static RipProject Load(string path)
     {
         var project = JsonSerializer.Deserialize<RipProject>(File.ReadAllText(path), Options)
-                      ?? throw new InvalidDataException("Project file is empty or not valid JSON.");
+                       ?? throw new InvalidDataException("Project file is empty or not valid JSON.");
+        Validate(project);
+        return project;
+    }
+
+    public static void Validate(RipProject project)
+    {
+        if (project.Version != CurrentVersion)
+            throw new InvalidDataException(
+                $"Unsupported project version {project.Version}; expected {CurrentVersion}.");
         if (string.IsNullOrWhiteSpace(project.SourcePath))
             throw new InvalidDataException("Project file has no source path.");
-        return project;
+        if (string.IsNullOrWhiteSpace(project.Identifier))
+            throw new InvalidDataException("Project identifier cannot be empty.");
+        _ = ParseHexAddress(project.Start, "start address");
+
+        if (!string.Equals(project.AddrMode, "Va", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(project.AddrMode, "Rva", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException($"Unknown address mode '{project.AddrMode}'.");
+        if (!Enum.TryParse(project.CallMode, ignoreCase: true, out CallFollowMode callMode) ||
+            !Enum.IsDefined(callMode))
+            throw new InvalidDataException($"Unknown call-follow mode '{project.CallMode}'.");
+        if (project.MaxInstructions < 0)
+            throw new InvalidDataException("Instruction cap cannot be negative.");
+
+        if (project.Endpoints is null || project.StopAfter is null ||
+            project.FollowedCallSites is null || project.DataKinds is null || project.Renames is null)
+            throw new InvalidDataException("Project collections cannot be null.");
+
+        ValidateUniqueAddresses(project.Endpoints, "endpoint");
+        ValidateUniqueAddresses(project.StopAfter, "stop-after address");
+        ValidateUniqueAddresses(project.FollowedCallSites, "followed call site");
+
+        var dataAddresses = new HashSet<ulong>();
+        foreach (var item in project.DataKinds)
+        {
+            if (item is null) throw new InvalidDataException("Data classification cannot be null.");
+            ulong va = ParseHexAddress(item.Va, "data classification address");
+            if (!dataAddresses.Add(va))
+                throw new InvalidDataException($"Duplicate data classification address 0x{va:X}.");
+            if (!Enum.IsDefined(item.Kind))
+                throw new InvalidDataException($"Unknown data-reference kind '{item.Kind}'.");
+        }
+
+        var renameAddresses = new HashSet<ulong>();
+        foreach (var item in project.Renames)
+        {
+            if (item is null) throw new InvalidDataException("Symbol rename cannot be null.");
+            ulong va = ParseHexAddress(item.Va, "symbol rename address");
+            if (!renameAddresses.Add(va))
+                throw new InvalidDataException($"Duplicate symbol rename address 0x{va:X}.");
+            if (!RipEngine.IsValidMasmIdentifier(item.Name))
+                throw new InvalidDataException($"'{item.Name}' is not a valid MASM symbol name.");
+        }
+    }
+
+    public static ulong ParseHexAddress(string? hex, string fieldName = "address")
+    {
+        string text = (hex ?? "").Trim();
+        if (text.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) text = text[2..];
+        else if (text.EndsWith("h", StringComparison.OrdinalIgnoreCase)) text = text[..^1];
+        if (text.Length == 0 ||
+            !ulong.TryParse(text, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ulong value))
+            throw new InvalidDataException($"Project {fieldName} '{hex}' is not valid hexadecimal.");
+        return value;
+    }
+
+    private static void ValidateUniqueAddresses(IEnumerable<string> values, string fieldName)
+    {
+        var seen = new HashSet<ulong>();
+        foreach (string? text in values)
+        {
+            ulong va = ParseHexAddress(text, fieldName);
+            if (!seen.Add(va))
+                throw new InvalidDataException($"Duplicate {fieldName} 0x{va:X}.");
+        }
     }
 }

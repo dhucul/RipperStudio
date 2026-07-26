@@ -46,8 +46,12 @@ public sealed class PeSection
     public bool ContainsRva(uint rva)
     {
         uint span = Math.Max(VirtualSize, SizeOfRawData);
-        return rva >= VirtualAddress && rva < VirtualAddress + span;
+        return rva >= VirtualAddress && (ulong)(rva - VirtualAddress) < span;
     }
+
+    /// <summary>True if <paramref name="rva"/> has bytes in this section's raw file payload.</summary>
+    internal bool ContainsFileBackedRva(uint rva) =>
+        rva >= VirtualAddress && (ulong)(rva - VirtualAddress) < SizeOfRawData;
 
     public override string ToString() =>
         $"{Name,-8} VA 0x{VirtualAddress:X8}  VSize 0x{VirtualSize:X}  Raw 0x{SizeOfRawData:X}  [{Characteristics}]";

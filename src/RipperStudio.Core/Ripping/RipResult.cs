@@ -24,9 +24,9 @@ public sealed class RipResult
 
     public ulong StartVa => Request.StartVa;
     public int InstructionCount => Instructions.Count;
-    public int ByteSpan => Instructions.Count == 0
+    public ulong ByteSpan => Instructions.Count == 0
         ? 0
-        : (int)(Instructions[^1].Va + (ulong)Instructions[^1].Length - Instructions[0].Va);
+        : checked(Instructions[^1].Va - Instructions[0].Va + (ulong)Instructions[^1].Length);
 
     /// <summary>
     /// <see cref="Instructions"/> reordered for presentation into <b>control-flow order</b>:

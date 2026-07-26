@@ -16,6 +16,7 @@ public static class ByteExporter
     /// <summary>The ripped instruction bytes concatenated in VA order.</summary>
     public static byte[] RawBytes(RipResult rip)
     {
+        EnsureExportable(rip);
         var bytes = new List<byte>();
         foreach (var insn in rip.Instructions) bytes.AddRange(insn.Bytes);
         return bytes.ToArray();
@@ -24,12 +25,20 @@ public static class ByteExporter
     /// <summary>Offset of the start instruction within <see cref="RawBytes"/> (bytes packed before it).</summary>
     public static int EntryOffset(RipResult rip)
     {
+        EnsureExportable(rip);
         int off = 0;
+        bool found = false;
         foreach (var insn in rip.Instructions)
         {
-            if (insn.Va == rip.StartVa) break;
-            off += insn.Bytes.Length;
+            if (insn.Va == rip.StartVa)
+            {
+                found = true;
+                break;
+            }
+            off = checked(off + insn.Bytes.Length);
         }
+        if (!found)
+            throw new InvalidOperationException("The rip does not contain its requested entry instruction.");
         return off;
     }
 
@@ -38,7 +47,7 @@ public static class ByteExporter
     {
         var bytes = RawBytes(rip);
         int entry = EntryOffset(rip);
-        string name = CIdent(rip.Request.Identifier);
+        string name = "rip_" + CIdent(rip.Request.Identifier);
         ulong lo = rip.Instructions.Count > 0 ? rip.Instructions[0].Va : rip.StartVa;
 
         var sb = new StringBuilder();
@@ -69,5 +78,11 @@ public static class ByteExporter
         if (sb.Length == 0) return "rip";
         if (sb[0] is >= '0' and <= '9') sb.Insert(0, '_');
         return sb.ToString();
+    }
+
+    private static void EnsureExportable(RipResult rip)
+    {
+        if (rip.InstructionCount == 0)
+            throw new InvalidOperationException("Cannot export an empty rip.");
     }
 }

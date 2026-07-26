@@ -24,7 +24,9 @@ public sealed class RipEngine
 
     public RipResult Trace(RipRequest request, CancellationToken token = default)
     {
-        var endpointVas = request.Endpoints.ToDictionary(e => e.Va, e => e);
+        var endpointVas = new Dictionary<ulong, Endpoint>();
+        foreach (var endpoint in request.Endpoints)
+            endpointVas[endpoint.Va] = endpoint; // public callers may provide duplicates; last definition wins
         var warnings = new List<string>();
 
         // VA -> decoded instruction (the ripped code set).
@@ -221,14 +223,14 @@ public sealed class RipEngine
                     continue; // base/index present -> dynamic address, can't resolve
 
                 if (_imports.ByIatVa.ContainsKey(addr)) { importHits.Add(addr); continue; }
-                if (_pe.IsMappedVa(addr)) sink.Add((instr.IP, addr, true));
+                if (_pe.IsImageVa(addr)) sink.Add((instr.IP, addr, true));
             }
             else if (IsImmediate(kind))
             {
                 ulong val = instr.GetImmediate(i);
                 // Only treat an immediate as an offset if it lands in real, non-code data.
                 if (_imports.ByIatVa.ContainsKey(val)) { importHits.Add(val); continue; }
-                if (_pe.IsMappedVa(val) && !_pe.IsExecutableVa(val))
+                if (_pe.IsImageVa(val) && !_pe.IsExecutableVa(val))
                     sink.Add((instr.IP, val, false));
             }
         }
@@ -258,13 +260,14 @@ public sealed class RipEngine
         IReadOnlyDictionary<ulong, Endpoint> endpoints)
     {
         var sites = new List<CallSiteInfo>();
+        var codeVas = instructions.Select(i => i.Va).ToHashSet();
         foreach (var insn in instructions)
         {
             if (!IsDirectCall(insn.Instruction)) continue;
             ulong target = insn.Instruction.NearBranchTarget;
             bool isEndpoint = endpoints.ContainsKey(target);
             bool isInternal = !isEndpoint && _pe.IsExecutableVa(target) && _pe.IsMappedVa(target);
-            bool followed = isInternal && ShouldFollow(req, insn.Va);
+            bool followed = isInternal && ShouldFollow(req, insn.Va) && codeVas.Contains(target);
             sites.Add(new CallSiteInfo(insn.Va, target, isInternal, isEndpoint, followed));
         }
         return sites;
@@ -279,42 +282,72 @@ public sealed class RipEngine
         var codeVas = new HashSet<ulong>(instructions.Select(x => x.Va));
         var symbols = new Dictionary<ulong, RipSymbol>();
 
-        symbols[req.StartVa] = new RipSymbol(req.StartVa, MasmIdentifier(req.Identifier), SymbolKind.Start);
+        // External names may intentionally be shared (two stubs repointed to one import).
+        // Reserve them before allocating code labels so a user entry label can never shadow one.
+        var usedCodeNames = new HashSet<string>(MasmReserved.Words, StringComparer.OrdinalIgnoreCase);
+        void ReserveExternal(string name) => usedCodeNames.Add(MasmIdentifier(name));
+        foreach (var va in calledSubs.Where(va => va != req.StartVa && !codeVas.Contains(va)))
+            ReserveExternal(Renamed(req, va, $"sub_{va:X}"));
+        foreach (var va in unfollowedTargets.Where(va => !codeVas.Contains(va)))
+            ReserveExternal(Renamed(req, va, $"sub_{va:X}"));
+        foreach (var va in branchTargets.Where(va => va != req.StartVa && !codeVas.Contains(va)))
+            ReserveExternal(Renamed(req, va, $"loc_{va:X}"));
+        foreach (var va in importHits)
+            if (_imports.ByIatVa.TryGetValue(va, out var imported)) ReserveExternal(imported.Symbol);
+        foreach (var va in endpointHits)
+            ReserveExternal(Renamed(req, va, endpoints[va].Name ?? $"endpoint_{va:X}"));
+
+        string CodeName(string requested, ulong va)
+        {
+            string baseName = MasmIdentifier(requested);
+            string candidate = baseName;
+            for (int suffix = 0; !usedCodeNames.Add(candidate); suffix++)
+                candidate = $"{baseName}_{va:X}_{suffix}";
+            return candidate;
+        }
+
+        static string ExternalName(string requested) => MasmIdentifier(requested);
+
+        symbols[req.StartVa] =
+            new RipSymbol(req.StartVa, CodeName(req.Identifier, req.StartVa), SymbolKind.Start);
 
         foreach (var va in calledSubs)
             if (va != req.StartVa && codeVas.Contains(va))
-                symbols.TryAdd(va, new RipSymbol(va, $"sub_{va:X}", SymbolKind.Sub));
+                symbols.TryAdd(va, new RipSymbol(va, CodeName($"sub_{va:X}", va), SymbolKind.Sub));
 
         // Followed call targets that fell outside the ripped set (beyond the cap): external
         // sub_ stubs, same as deliberately-unfollowed calls — otherwise "call <addr>" has no
         // label (MASM A2076).
         foreach (var va in calledSubs)
             if (va != req.StartVa && !codeVas.Contains(va) && !symbols.ContainsKey(va))
-                symbols.TryAdd(va, new RipSymbol(va, Renamed(req, va, $"sub_{va:X}"), SymbolKind.UnfollowedCall));
+                symbols.TryAdd(va, new RipSymbol(
+                    va, ExternalName(Renamed(req, va, $"sub_{va:X}")), SymbolKind.UnfollowedCall));
 
         foreach (var va in branchTargets)
             if (va != req.StartVa && codeVas.Contains(va))
-                symbols.TryAdd(va, new RipSymbol(va, $"loc_{va:X}", SymbolKind.Loc));
+                symbols.TryAdd(va, new RipSymbol(va, CodeName($"loc_{va:X}", va), SymbolKind.Loc));
 
         // Internal calls that were deliberately not followed: external sub_ stubs.
         foreach (var va in unfollowedTargets)
             if (!codeVas.Contains(va))
-                symbols.TryAdd(va, new RipSymbol(va, Renamed(req, va, $"sub_{va:X}"), SymbolKind.UnfollowedCall));
+                symbols.TryAdd(va, new RipSymbol(
+                    va, ExternalName(Renamed(req, va, $"sub_{va:X}")), SymbolKind.UnfollowedCall));
 
         // Branch targets that fell outside the ripped set (beyond the instruction cap, or
         // an unmapped/undecoded path): emit external loc_ stubs so the jump still names a
         // defined symbol and the rip assembles, instead of a bare address (MASM A2076).
         foreach (var va in branchTargets)
             if (va != req.StartVa && !codeVas.Contains(va) && !symbols.ContainsKey(va))
-                symbols.TryAdd(va, new RipSymbol(va, Renamed(req, va, $"loc_{va:X}"), SymbolKind.ExternBranch));
+                symbols.TryAdd(va, new RipSymbol(
+                    va, ExternalName(Renamed(req, va, $"loc_{va:X}")), SymbolKind.ExternBranch));
 
         foreach (var va in importHits)
             if (_imports.ByIatVa.TryGetValue(va, out var fn))
-                symbols.TryAdd(va, new RipSymbol(va, fn.Symbol, SymbolKind.Import));
+                symbols.TryAdd(va, new RipSymbol(va, ExternalName(fn.Symbol), SymbolKind.Import));
 
         foreach (var va in endpointHits)
         {
-            string name = Renamed(req, va, endpoints[va].Name ?? $"endpoint_{va:X}");
+            string name = ExternalName(Renamed(req, va, endpoints[va].Name ?? $"endpoint_{va:X}"));
             symbols.TryAdd(va, new RipSymbol(va, name, SymbolKind.Endpoint));
         }
 
@@ -331,9 +364,21 @@ public sealed class RipEngine
         s = (s ?? "").Trim();
         if (s.Length == 0) return "Keygen";
         var chars = s.Select(c =>
-            c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '_' ? c : '_').ToArray();
+            c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9')
+                or '_' or '@' or '$' or '?' ? c : '_').ToArray();
         string r = new string(chars);
-        return r[0] is >= '0' and <= '9' ? "_" + r : r;
+        if (r[0] is >= '0' and <= '9') r = "_" + r;
+        if (MasmReserved.IsReserved(r)) r = "_" + r;
+        return r;
+    }
+
+    /// <summary>True when a user-supplied name is already a safe, non-reserved MASM identifier.</summary>
+    public static bool IsValidMasmIdentifier(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        string trimmed = name.Trim();
+        return string.Equals(trimmed, name, StringComparison.Ordinal) &&
+               string.Equals(MasmIdentifier(trimmed), trimmed, StringComparison.Ordinal);
     }
 
     /// <summary>The user's repoint name for <paramref name="va"/>, else <paramref name="fallback"/>.</summary>

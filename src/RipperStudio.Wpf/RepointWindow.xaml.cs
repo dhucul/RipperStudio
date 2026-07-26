@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Windows;
 using System.Windows.Input;
+using RipperStudio.Core.Ripping;
 
 namespace RipperStudio.Wpf;
 
@@ -42,7 +43,22 @@ public partial class RepointWindow : Window
         ImportsList.ItemsSource = importNames.ToList();
     }
 
-    private void OnOk(object sender, RoutedEventArgs e) => DialogResult = true;
+    private void OnOk(object sender, RoutedEventArgs e)
+    {
+        RepointEntry? invalid = _entries.FirstOrDefault(entry =>
+        {
+            string name = (entry.RepointTo ?? "").Trim();
+            return name.Length > 0 && !RipEngine.IsValidMasmIdentifier(name);
+        });
+        if (invalid is not null)
+        {
+            MessageBox.Show(this,
+                $"'{invalid.RepointTo}' is not a valid MASM symbol name.",
+                "Invalid symbol", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        DialogResult = true;
+    }
 
     private void OnImportDoubleClick(object sender, MouseButtonEventArgs e)
     {
