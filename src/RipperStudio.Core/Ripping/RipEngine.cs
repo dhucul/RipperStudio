@@ -131,6 +131,11 @@ public sealed class RipEngine
     {
         ulong fallThrough = instr.IP + (ulong)instr.Length;
 
+        // Only a NEAR branch carries a statically resolvable target. Iced reports a far
+        // branch (jmp/call ptr16:32) as UnconditionalBranch/Call too, but NearBranchTarget
+        // yields 0 for it — which would queue VA 0 and mint a bogus extern loc_0 stub.
+        bool nearTarget = IsNearBranch(instr);
+
         switch (instr.FlowControl)
         {
             case FlowControl.Next:
@@ -140,6 +145,7 @@ public sealed class RipEngine
 
             case FlowControl.Call:
             {
+                if (!nearTarget) { enqueue(fallThrough); break; } // far call: returns, can't follow
                 ulong target = instr.NearBranchTarget;
                 if (endpoints.ContainsKey(target)) endpointHits.Add(target);
                 else if (_pe.IsExecutableVa(target) && _pe.IsMappedVa(target))
@@ -153,6 +159,7 @@ public sealed class RipEngine
 
             case FlowControl.ConditionalBranch:
             {
+                if (!nearTarget) { enqueue(fallThrough); break; }
                 ulong target = instr.NearBranchTarget;
                 if (endpoints.ContainsKey(target)) endpointHits.Add(target);
                 else { branchTargets.Add(target); enqueue(target); }
@@ -162,6 +169,7 @@ public sealed class RipEngine
 
             case FlowControl.UnconditionalBranch:
             {
+                if (!nearTarget) break; // far jmp: no resolvable target and no fall-through
                 ulong target = instr.NearBranchTarget;
                 if (endpoints.ContainsKey(target)) endpointHits.Add(target);
                 else { branchTargets.Add(target); enqueue(target); }
@@ -187,8 +195,7 @@ public sealed class RipEngine
         in Instruction instr, IReadOnlyDictionary<ulong, Endpoint> endpoints,
         HashSet<ulong> endpointHits, HashSet<ulong> branchTargets, HashSet<ulong> calledSubs)
     {
-        if (instr.Op0Kind is not (OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64))
-            return;
+        if (!IsNearBranch(instr)) return;
         ulong target = instr.NearBranchTarget;
         if (endpoints.ContainsKey(target)) { endpointHits.Add(target); return; }
         switch (instr.FlowControl)
@@ -250,9 +257,13 @@ public sealed class RipEngine
         _ => true,
     };
 
+    /// <summary>True when operand 0 is a near branch, i.e. <c>NearBranchTarget</c> is meaningful.
+    /// Iced returns 0 from that property for every other operand kind (notably far branches).</summary>
+    private static bool IsNearBranch(in Instruction instr) =>
+        instr.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64;
+
     private static bool IsDirectCall(in Instruction instr) =>
-        instr.FlowControl == FlowControl.Call &&
-        instr.Op0Kind is OpKind.NearBranch64 or OpKind.NearBranch32 or OpKind.NearBranch16;
+        instr.FlowControl == FlowControl.Call && IsNearBranch(instr);
 
     /// <summary>List every direct call in the rip with whether this trace followed it.</summary>
     private List<CallSiteInfo> BuildCallSites(
@@ -393,6 +404,9 @@ public sealed class RipEngine
         Dictionary<ulong, RipSymbol> symbols)
     {
         var byVa = new Dictionary<ulong, DataReference>();
+        // Membership set per datum: a hot datum (format string, jump-table base) can be
+        // referenced thousands of times, and a List.Contains scan per hit is quadratic.
+        var seenFrom = new Dictionary<ulong, HashSet<ulong>>();
         foreach (var (from, target, viaMem) in raw)
         {
             // Anything that turned out to be code or an already-named symbol isn't data.
@@ -403,8 +417,10 @@ public sealed class RipEngine
             {
                 dr = new DataReference(_pe, target, SuggestKind(target), viaMem);
                 byVa[target] = dr;
+                seenFrom[target] = [];
             }
-            if (!dr.ReferencedFrom.Contains(from)) dr.ReferencedFrom.Add(from);
+            // ReferencedFrom keeps first-seen order; the set only answers "already listed?".
+            if (seenFrom[target].Add(from)) dr.ReferencedFrom.Add(from);
         }
         return byVa.Values.OrderBy(d => d.Va).ToList();
     }

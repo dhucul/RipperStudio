@@ -14,6 +14,17 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+
+        // Only the async handlers guard themselves. A throw in a synchronous handler — or in a
+        // DisasmLine.Text formatted lazily inside a WPF binding — would otherwise tear the
+        // process down with no diagnostic at all.
+        DispatcherUnhandledException += (_, args) =>
+        {
+            MessageBox.Show(args.Exception.Message, "Unexpected error",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+            args.Handled = true;
+        };
+
         var win = new MainWindow();
         MainWindow = win;
         win.Show();

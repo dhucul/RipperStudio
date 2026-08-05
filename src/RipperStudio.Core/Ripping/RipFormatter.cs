@@ -52,11 +52,13 @@ public sealed class DisasmLine
 public static class RipFormatter
 {
     /// <summary>Build the VA → label map from symbols plus classified data refs.</summary>
-    public static Dictionary<ulong, string> BuildNameMap(RipResult rip)
+    /// <param name="kinds">Optional VA → kind snapshot; see <see cref="BuildDataLabels"/>.</param>
+    public static Dictionary<ulong, string> BuildNameMap(
+        RipResult rip, IReadOnlyDictionary<ulong, DataRefKind>? kinds = null)
     {
         var names = new Dictionary<ulong, string>();
         foreach (var (va, sym) in rip.Symbols) names[va] = sym.Name;
-        foreach (var (va, label) in BuildDataLabels(rip)) names[va] = label;
+        foreach (var (va, label) in BuildDataLabels(rip, kinds)) names[va] = label;
         return names;
     }
 
@@ -65,7 +67,11 @@ public static class RipFormatter
     /// different short strings) can collide; collisions get a "_VA" suffix so the
     /// disassembly and the .data definitions never disagree or define a dup label.
     /// </summary>
-    public static Dictionary<ulong, string> BuildDataLabels(RipResult rip)
+    /// <param name="kinds">Optional VA → kind snapshot. The live view passes null and reads each
+    /// reference's current <see cref="DataReference.Kind"/>; a background export passes a snapshot
+    /// so a concurrent reclassification on the UI thread can't desync labels from definitions.</param>
+    public static Dictionary<ulong, string> BuildDataLabels(
+        RipResult rip, IReadOnlyDictionary<ulong, DataRefKind>? kinds = null)
     {
         var result = new Dictionary<ulong, string>();
         // MASM is case-INSENSITIVE for symbols (ml64 has no `option casemap:none`), so the
@@ -77,7 +83,8 @@ public static class RipFormatter
         foreach (var s in rip.Symbols.Values) used.Add(s.Name);
         foreach (var d in rip.DataReferences.OrderBy(x => x.Va))
         {
-            string baseLabel = RipEngine.MasmIdentifier(d.Label);
+            string baseLabel = RipEngine.MasmIdentifier(
+                kinds is not null && kinds.TryGetValue(d.Va, out var k) ? d.LabelFor(k) : d.Label);
             string label = baseLabel;
             for (int suffix = 0; !used.Add(label); suffix++)
                 label = $"{baseLabel}_{d.Va:X}_{suffix}";

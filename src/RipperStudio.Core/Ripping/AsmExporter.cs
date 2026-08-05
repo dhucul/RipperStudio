@@ -26,8 +26,15 @@ public sealed class AsmExporter
         if (rip.InstructionCount == 0)
             throw new InvalidOperationException("Cannot export an empty rip.");
 
-        var dataLabels = RipFormatter.BuildDataLabels(rip);
-        var names = RipFormatter.BuildNameMap(rip);
+        // Snapshot the user-mutable classifications up front. The export can run on a background
+        // thread (the reassembly check) while the UI thread reclassifies a reference; without a
+        // snapshot the labels built here and the definitions written later read Kind at different
+        // instants, emitting e.g. a string-derived label "aFormat" on a "dd 0…h" directive.
+        var kinds = new Dictionary<ulong, DataRefKind>(rip.DataReferences.Count);
+        foreach (var d in rip.DataReferences) kinds[d.Va] = d.Kind;
+
+        var dataLabels = RipFormatter.BuildDataLabels(rip, kinds);
+        var names = RipFormatter.BuildNameMap(rip, kinds);
         var formatter = RipFormatter.Create(names, signedImmediates: true);
         var sb = new StringBuilder();
 
@@ -35,7 +42,7 @@ public sealed class AsmExporter
         WriteLinkerDirectives(sb, rip);
         WriteIncludeLibs(sb, rip);
         WriteExterns(sb, rip);
-        WriteData(sb, rip, dataLabels);
+        WriteData(sb, rip, dataLabels, kinds);
         WriteCode(sb, rip, formatter);
 
         sb.AppendLine();
@@ -194,7 +201,10 @@ public sealed class AsmExporter
             imports, _ => "");
     }
 
-    private void WriteData(StringBuilder sb, RipResult rip, IReadOnlyDictionary<ulong, string> labels)
+    private void WriteData(
+        StringBuilder sb, RipResult rip,
+        IReadOnlyDictionary<ulong, string> labels,
+        IReadOnlyDictionary<ulong, DataRefKind> kinds)
     {
         if (rip.DataReferences.Count == 0) return;
         sb.AppendLine(".data");
@@ -205,8 +215,9 @@ public sealed class AsmExporter
             var refs = d.ReferencedFrom;
             string from = string.Join(", ", refs.Take(maxRefs).Select(v => $"0x{v:X}"));
             if (refs.Count > maxRefs) from += $", +{refs.Count - maxRefs} more";
-            string label = labels.TryGetValue(d.Va, out var l) ? l : d.Label;
-            sb.AppendLine($"{d.ToAsm(label)}   ; ref'd from {from}");
+            var kind = kinds.TryGetValue(d.Va, out var k) ? k : d.Kind;
+            string label = labels.TryGetValue(d.Va, out var l) ? l : d.LabelFor(kind);
+            sb.AppendLine($"{d.ToAsm(label, kind)}   ; ref'd from {from}");
         }
         sb.AppendLine();
     }

@@ -60,8 +60,19 @@ public static class ByteExporter
         sb.AppendLine("/*          shared bytes twice. Best used for a single contiguous routine.        */");
         sb.AppendLine();
         sb.AppendLine($"unsigned char {name}[{bytes.Length}] = {{");
+        // Indexed, not Skip/Take: LINQ's Skip re-walks the array from the start on every row,
+        // making a large rip quadratic (and freezing the UI thread that calls this).
         for (int i = 0; i < bytes.Length; i += 16)
-            sb.AppendLine("    " + string.Join(", ", bytes.Skip(i).Take(16).Select(b => $"0x{b:X2}")) + ",");
+        {
+            sb.Append("    ");
+            int end = Math.Min(i + 16, bytes.Length);
+            for (int j = i; j < end; j++)
+            {
+                if (j > i) sb.Append(", ");
+                sb.Append("0x").Append(bytes[j].ToString("X2"));
+            }
+            sb.AppendLine(",");
+        }
         sb.AppendLine("};");
         sb.AppendLine($"#define {name.ToUpperInvariant()}_ENTRY 0x{entry:X}");
         return sb.ToString();

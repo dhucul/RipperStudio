@@ -391,7 +391,7 @@ static int RunBytesTest(string[] args)
 
     byte[] raw = session.ExportBytes(rip);
     string carray = session.ExportCArray(rip);
-    int expectedLen = rip.Instructions.Sum(i => i.Bytes.Length);
+    int expectedLen = rip.Instructions.Sum(i => i.Length); // Length is free; Bytes re-reads the image
     int entry = ByteExporter.EntryOffset(rip);
     var startInsn = rip.Instructions.First(i => i.Va == rip.StartVa);
 

@@ -54,6 +54,10 @@ public static class Reassembler
                 $"\"Desktop development with C++\" workload, or set the " +
                 $"{(x64 ? "RIPPER_ML64" : "RIPPER_ML")} environment variable to the assembler's full path.");
 
+        // The .asm is deliberately kept on disk for inspection (surfaced as AsmPath), so nothing
+        // deletes this directory on the way out. Reap older ones first, otherwise every check —
+        // and every re-trace-then-check cycle — leaves a directory in %TEMP% permanently.
+        PruneOldAsmDirs(keep: 5);
         string dir = Path.Combine(Path.GetTempPath(), "RipperStudio_asm_" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(dir);
         string asmPath = Path.Combine(dir, "rip.asm");
@@ -120,6 +124,20 @@ public static class Reassembler
             AssemblerFound = true, AssemblerPath = ml, AsmPath = asmPath,
             Success = ok, ExitCode = exit, Diagnostics = diags, Output = combined,
         };
+    }
+
+    /// <summary>Delete all but the newest <paramref name="keep"/> kept-.asm directories left by
+    /// previous runs. Best-effort: a directory currently open elsewhere is simply skipped.</summary>
+    private static void PruneOldAsmDirs(int keep)
+    {
+        try
+        {
+            foreach (string old in Directory.EnumerateDirectories(Path.GetTempPath(), "RipperStudio_asm_*")
+                         .OrderByDescending(Directory.GetCreationTimeUtc)
+                         .Skip(keep))
+                try { Directory.Delete(old, recursive: true); } catch { /* in use / denied */ }
+        }
+        catch { /* temp not enumerable; nothing to prune */ }
     }
 
     /// <summary>Locate ml64.exe (x64) / ml.exe (x86): env override, then PATH, then the latest VS install.</summary>
@@ -237,8 +255,11 @@ public static class Reassembler
             if (!m.Success) continue;
             var sev = m.Groups["sev"].Value.Equals("warning", StringComparison.OrdinalIgnoreCase)
                 ? AsmSeverity.Warning : AsmSeverity.Error;
+            // The \d+ capture is unbounded and this parses assembler output over an .asm that
+            // embeds strings lifted from the target binary, so don't let a long digit run throw.
+            if (!int.TryParse(m.Groups["line"].Value, out int lineNo)) lineNo = 0;
             list.Add(new AsmDiagnostic(
-                int.Parse(m.Groups["line"].Value),
+                lineNo,
                 sev,
                 m.Groups["code"].Value.ToUpperInvariant(),
                 m.Groups["msg"].Value.Trim()));

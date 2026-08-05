@@ -111,23 +111,32 @@ public sealed class PeFile : IDisposable
         return (ReadU32(off), ReadU32(off + 4));
     }
 
-    public IReadOnlyList<PeSection> Sections
+    private PeSection[]? _sections;
+
+    /// <summary>
+    /// The image's section headers. Built once and cached: the mapping is read-only, so the
+    /// table never changes, and this is on the hot path — every VA/RVA query below funnels
+    /// through <see cref="FindSectionByRva"/>, which a trace performs several times per
+    /// instruction. Rebuilding the list per call allocated millions of objects per rip.
+    /// </summary>
+    public IReadOnlyList<PeSection> Sections => _sections ??= BuildSections();
+
+    private PeSection[] BuildSections()
     {
-        get
-        {
-            var list = new List<PeSection>(NumberOfSections);
-            for (int i = 0; i < NumberOfSections; i++)
-                list.Add(new PeSection(this, SectionTableOffset + i * PeSection.Size));
-            return list;
-        }
+        var list = new PeSection[NumberOfSections];
+        for (int i = 0; i < list.Length; i++)
+            list[i] = new PeSection(this, SectionTableOffset + i * PeSection.Size);
+        return list;
     }
 
     /// <summary>Find the section containing <paramref name="rva"/>, or null.</summary>
     public PeSection? FindSectionByRva(uint rva)
     {
-        foreach (var s in Sections)
-            if (s.ContainsRva(rva))
-                return s;
+        // Indexed over the cached array: no enumerator allocation on this hot path.
+        var sections = _sections ??= BuildSections();
+        for (int i = 0; i < sections.Length; i++)
+            if (sections[i].ContainsRva(rva))
+                return sections[i];
         return null;
     }
 

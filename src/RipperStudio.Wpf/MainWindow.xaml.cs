@@ -122,6 +122,18 @@ public partial class MainWindow : Window
     /// <summary>The All-terms (AND/OR) toggle changed — re-apply the filter under the new mode.</summary>
     private void OnDisasmFilterModeChanged(object sender, RoutedEventArgs e) => _disasmView?.Refresh();
 
+    /// <summary>
+    /// Flush a pending filter debounce so the view reflects the Filter box's current text right
+    /// now. Setting <c>DisasmFilterBox.Text</c> only starts the 250 ms timer, so a caller that
+    /// sets the text and reads the resulting line count in the same synchronous block would
+    /// otherwise measure the *previous* (unfiltered) view. Used by the scripted demo checks.
+    /// </summary>
+    private void ApplyDisasmFilterNow()
+    {
+        _disasmFilterTimer?.Stop();
+        _disasmView?.Refresh();
+    }
+
     /// <summary>Reset button: clear the filter so the whole listing shows again.</summary>
     private void OnDisasmFilterReset(object sender, RoutedEventArgs e) => DisasmFilterBox.Clear();
 
@@ -154,9 +166,13 @@ public partial class MainWindow : Window
         var terms = ParseFilterTerms(q);
         if (terms.Count == 0) return true;   // nothing to filter on (e.g. an empty "")
         bool requireAll = DisasmFilterAndBox?.IsChecked == true;
+        // The address is free metadata; line.Text formats the instruction on first touch. Test
+        // the VA first so an address-shaped query never forces a format pass over the whole rip.
+        string va = line.Va.ToString("X8");
         foreach (string term in terms)
         {
-            bool hit = line.Text.Contains(term, StringComparison.OrdinalIgnoreCase);
+            bool hit = va.Contains(term, StringComparison.OrdinalIgnoreCase)
+                    || line.Text.Contains(term, StringComparison.OrdinalIgnoreCase);
             if (requireAll) { if (!hit) return false; }   // AND: any miss rejects the line
             else if (hit) return true;                    // OR: any hit accepts the line
         }
@@ -358,6 +374,7 @@ public partial class MainWindow : Window
     {
         FilePath.Text = path;
         _rip = null;
+        _instrByVa = [];            // these belong to the previous session's (disposed) PeFile
         RenderDisassembly();        // clears the listing + navigation maps/history (rip is null)
         _dataRefs.Clear();
         _endpoints.Clear();         // endpoints are VAs specific to the previous file
@@ -459,8 +476,14 @@ public partial class MainWindow : Window
         {
             if (_dataRefs.FirstOrDefault() is { } dr0) _dataKindOverrides[dr0.Va] = DataRefKind.Bytes;
             string projPath = Path.Combine(Path.GetTempPath(), "rip_demo.rsproj");
-            RipProjectStore.Save(projPath, CaptureProject());
-            Log($"[demo] saved project -> {projPath}");
+            // Guarded: an unwritable %TEMP% would otherwise escape RunDemo into OnStartup,
+            // where nothing catches it, and take the process down at launch.
+            try
+            {
+                RipProjectStore.Save(projPath, CaptureProject());
+                Log($"[demo] saved project -> {projPath}");
+            }
+            catch (Exception ex) { Log($"[demo] save project failed: {ex.Message}"); }
         }
 
         // Exercise disassembly navigation: select the first branch/call whose target is in
@@ -543,6 +566,7 @@ public partial class MainWindow : Window
             RecursiveRadio.IsChecked = true; // guarded no-op
             RunTrace(verbose: false);
             DisasmFilterBox.Text = "call";
+            ApplyDisasmFilterNow(); // the debounce would not have fired before the count below
             int shown = _disasmView?.Cast<object>().Count() ?? 0;
             Log($"[disasmfilter] filtered to \"call\": {shown} of {_disasm.Count} lines shown.");
         }
@@ -556,6 +580,7 @@ public partial class MainWindow : Window
             RecursiveRadio.IsChecked = true; // guarded no-op
             RunTrace(verbose: false);
             DisasmFilterBox.Text = "call";
+            ApplyDisasmFilterNow(); // ditto: measure the filtered view, not the pre-debounce one
             int filtered = _disasmView?.Cast<object>().Count() ?? 0;
             JumpTo(_rip!.StartVa);
             var sel = DisasmList.SelectedItem as DisasmLine;
@@ -588,9 +613,8 @@ public partial class MainWindow : Window
             int before = _traceCount;
             Log($"[multitick] toggling {picks.Count} calls in one burst (trace # is {before})");
             foreach (var vm in picks) ApplyCallFollow(vm.SiteVa, true);
-            Dispatcher.InvokeAsync(
-                () => Log($"[multitick] settled at trace #{_traceCount} (delta {_traceCount - before}; debounced => 1)"),
-                DispatcherPriority.Background);
+            AfterRetrace(
+                () => Log($"[multitick] settled at trace #{_traceCount} (delta {_traceCount - before}; debounced => 1)"));
         }
     }
 
@@ -608,14 +632,14 @@ public partial class MainWindow : Window
         Log($"[kindtest] classified data ref 0x{va:X} as {target} (was {original})");
 
         ApplyCallFollow(call.SiteVa, true);   // queues a deferred live re-trace (rebuilds _dataRefs)
-        Dispatcher.InvokeAsync(() =>           // runs AFTER that re-trace (same priority, FIFO)
+        AfterRetrace(() =>                     // runs once that re-trace has actually completed
         {
             var after = _dataRefs.FirstOrDefault(x => x.Va == va);
             string result = after is null ? "MISSING"
                 : after.Kind == target ? $"PASS (still {target})"
                 : $"FAIL (reverted to {after.Kind})";
             Log($"[kindtest] after live re-trace, 0x{va:X} -> {result}");
-        }, DispatcherPriority.Background);
+        });
     }
 
     // ---- Steps 3-4: endpoints ----
@@ -754,7 +778,9 @@ public partial class MainWindow : Window
         VerifyBytesButton.IsEnabled = exportable;
     }
 
-    /// <summary>Synchronous trace — live re-traces, project restore, demo. No cancellation.</summary>
+    /// <summary>Synchronous trace — project restore and the scripted <c>--demo</c> steps, which
+    /// need the rip complete when the call returns. Blocks the dispatcher for the duration, so
+    /// anything the user can trigger repeatedly should use <see cref="RunTraceAsync"/> instead.</summary>
     private bool RunTrace(bool verbose)
     {
         var request = BuildTraceRequest();
@@ -762,6 +788,46 @@ public partial class MainWindow : Window
         try { ProcessTraceResult(_session!.Trace(request), verbose); }
         catch (Exception ex) { Log($"! Trace failed: {ex.Message}"); return false; }
         return true;
+    }
+
+    /// <summary>
+    /// Background, cancellable trace sharing the Start-trace button's plumbing. The live
+    /// re-trace (ticking a call-follow checkbox) and Repoint route through here: with the
+    /// default uncapped rip (<c>MaxInstructions = 0</c>) a synchronous re-trace would block
+    /// the dispatcher for its whole duration, leaving the Stop button unreachable.
+    /// </summary>
+    private async Task<bool> RunTraceAsync(bool verbose)
+    {
+        if (_session is null || _tracing) return false;
+        var request = BuildTraceRequest();
+        if (request is null) return false;
+
+        _traceCts = new CancellationTokenSource();
+        var cts = _traceCts;
+        var token = cts.Token;
+        var session = _session;
+        long generation = _sessionGeneration;
+        SetTracing(true);
+        try
+        {
+            var rip = await Task.Run(() => session.Trace(request, token));
+            if (_closing || generation != _sessionGeneration || !ReferenceEquals(session, _session))
+                return false;
+            ProcessTraceResult(rip, verbose); // partial result if it was stopped
+            return true;
+        }
+        catch (Exception ex)
+        {
+            if (!_closing) Log($"! Trace failed: {ex.Message}");
+            return false;
+        }
+        finally
+        {
+            SetTracing(false);
+            cts.Dispose();
+            if (ReferenceEquals(_traceCts, cts)) _traceCts = null;
+            TryDisposeSessionOnClose();
+        }
     }
 
     /// <summary>Start trace button: runs the trace off the UI thread so it stays responsive and stoppable.</summary>
@@ -888,9 +954,30 @@ public partial class MainWindow : Window
             ulong? keep = _retraceKeepSite;
             _retraceKeepSite = null;
             if (_tracing || _closing) return;
-            if (RunTrace(verbose: false) && keep is ulong site) ScrollCallIntoView(site);
+            // Assigned synchronously here (RetraceAsync runs up to its first await before
+            // returning), so anything queued behind this callback can observe the real task.
+            _retraceIdle = RetraceAsync(keep);
         }, DispatcherPriority.Background);
     }
+
+    private async Task RetraceAsync(ulong? keep)
+    {
+        if (await RunTraceAsync(verbose: false) && keep is ulong site) ScrollCallIntoView(site);
+    }
+
+    /// <summary>Completes when the in-flight live re-trace (if any) has finished.</summary>
+    private Task _retraceIdle = Task.CompletedTask;
+
+    /// <summary>Run <paramref name="then"/> on the UI thread once any queued or in-flight live
+    /// re-trace has completed. The scripted demo checks use this rather than relying on
+    /// dispatcher FIFO, which no longer orders correctly now the re-trace awaits a background
+    /// trace instead of running inline.</summary>
+    private void AfterRetrace(Action then) =>
+        Dispatcher.InvokeAsync(async () =>
+        {
+            try { await _retraceIdle; } catch { /* the re-trace already logged its failure */ }
+            then();
+        }, DispatcherPriority.Background);
 
     private void ScrollCallIntoView(ulong siteVa)
     {
@@ -1029,7 +1116,9 @@ public partial class MainWindow : Window
         foreach (ulong k in _instrByVa.Keys)
             if (k <= va && (!found || k > best)) { best = k; found = true; }
         if (!found || !_instrByVa.TryGetValue(best, out var instruction)) return va;
-        return va - best < (ulong)instruction.Bytes.Length ? best : va;
+        // Length, not Bytes.Length: Bytes re-reads the instruction off the memory-mapped image
+        // and allocates an array, just to be measured.
+        return va - best < (ulong)instruction.Length ? best : va;
     }
 
     private void OnDisasmContextMenuOpening(object sender, ContextMenuEventArgs e)
@@ -1237,59 +1326,86 @@ public partial class MainWindow : Window
 
     // ---- Steps 6-7: Save to .asm ----
 
-    private void OnSaveAsm(object sender, RoutedEventArgs e)
+    private async void OnSaveAsm(object sender, RoutedEventArgs e)
     {
         if (_session is null || _rip is null) return;
+        var session = _session;
+        var rip = _rip;
 
         var dlg = new SaveFileDialog
         {
             Title = "Save ripped routine",
             Filter = "Assembly source (*.asm)|*.asm|All files (*.*)|*.*",
-            FileName = $"{_rip.Request.Identifier}.asm",
+            FileName = $"{rip.Request.Identifier}.asm",
         };
         if (dlg.ShowDialog(this) != true) return;
+        string path = dlg.FileName;
 
+        // Formatting every instruction plus dumping the data block is O(rip) work; keep it off
+        // the dispatcher. BeginSessionRead also blocks a session switch until the write lands.
+        BeginSessionRead();
+        SaveButton.IsEnabled = false;
         try
         {
-            string asm = _session.ExportAsm(_rip);
-            File.WriteAllText(dlg.FileName, asm, Encoding.ASCII);
-            Log($"Saved {Path.GetFileName(dlg.FileName)} ({_rip.InstructionCount} instructions).");
+            await Task.Run(() => File.WriteAllText(path, session.ExportAsm(rip), Encoding.ASCII));
+            if (!_closing) Log($"Saved {Path.GetFileName(path)} ({rip.InstructionCount} instructions).");
         }
         catch (Exception ex)
         {
-            Log($"! Save failed: {ex.Message}");
+            if (!_closing) Log($"! Save failed: {ex.Message}");
+        }
+        finally
+        {
+            EndSessionRead();
+            SaveButton.IsEnabled = !_closing && !_tracing && _rip is { InstructionCount: > 0 };
         }
     }
 
-    private void OnExportBytes(object sender, RoutedEventArgs e)
+    private async void OnExportBytes(object sender, RoutedEventArgs e)
     {
         if (_session is null || _rip is null) return;
+        var session = _session;
+        var rip = _rip;
 
         var dlg = new SaveFileDialog
         {
             Title = "Export ripped bytes",
             Filter = "C array (*.c)|*.c|C header (*.h)|*.h|Raw binary (*.bin)|*.bin|All files (*.*)|*.*",
-            FileName = $"{_rip.Request.Identifier}.c",
+            FileName = $"{rip.Request.Identifier}.c",
         };
         if (dlg.ShowDialog(this) != true) return;
+        string path = dlg.FileName;
+        bool raw = path.EndsWith(".bin", StringComparison.OrdinalIgnoreCase);
 
+        BeginSessionRead();
+        ExportBytesButton.IsEnabled = false;
         try
         {
-            if (dlg.FileName.EndsWith(".bin", StringComparison.OrdinalIgnoreCase))
+            int written = await Task.Run(() =>
             {
-                byte[] bytes = _session.ExportBytes(_rip);
-                File.WriteAllBytes(dlg.FileName, bytes);
-                Log($"Exported {bytes.Length} raw bytes to {Path.GetFileName(dlg.FileName)}.");
-            }
-            else
-            {
-                File.WriteAllText(dlg.FileName, _session.ExportCArray(_rip), Encoding.ASCII);
-                Log($"Exported C array to {Path.GetFileName(dlg.FileName)}.");
-            }
+                if (raw)
+                {
+                    byte[] bytes = session.ExportBytes(rip);
+                    File.WriteAllBytes(path, bytes);
+                    return bytes.Length;
+                }
+                string text = session.ExportCArray(rip);
+                File.WriteAllText(path, text, Encoding.ASCII);
+                return text.Length;
+            });
+            if (!_closing)
+                Log(raw
+                    ? $"Exported {written} raw bytes to {Path.GetFileName(path)}."
+                    : $"Exported C array to {Path.GetFileName(path)}.");
         }
         catch (Exception ex)
         {
-            Log($"! Export bytes failed: {ex.Message}");
+            if (!_closing) Log($"! Export bytes failed: {ex.Message}");
+        }
+        finally
+        {
+            EndSessionRead();
+            ExportBytesButton.IsEnabled = !_closing && !_tracing && _rip is { InstructionCount: > 0 };
         }
     }
 
@@ -1400,7 +1516,7 @@ public partial class MainWindow : Window
 
     // ---- Step 7: repoint external stubs to imports / custom names ----
 
-    private void OnRepoint(object sender, RoutedEventArgs e)
+    private async void OnRepoint(object sender, RoutedEventArgs e)
     {
         if (_session is null || _rip is null) return;
 
@@ -1426,7 +1542,7 @@ public partial class MainWindow : Window
             else _symbolRenames.Remove(entry.Va);
         }
         Log($"Repointed {_symbolRenames.Count} external symbol(s); re-tracing.");
-        RunTrace(verbose: false);
+        await RunTraceAsync(verbose: false);
     }
 
     /// <summary>The default (un-renamed) stub label for an external symbol, for display.</summary>

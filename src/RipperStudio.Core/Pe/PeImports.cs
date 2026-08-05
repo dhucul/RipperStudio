@@ -121,10 +121,15 @@ public sealed class ImportTable
         int intOff = pe.RvaToOffset(nameThunkRva);
         if (intOff < 0) return;
 
+        // A well-formed INT is NUL-terminated. Without a cap, a malformed or truncated table
+        // walks every pointer-sized slot to end-of-file, materialising one ImportedFunction
+        // (plus its name string) per slot — millions of records, and an OOM on a large target,
+        // all before the user has even started a trace.
+        const int maxThunks = 65536;
         int ptr = pe.PointerSize;
         ulong ordinalFlag = pe.Is64Bit ? 0x8000_0000_0000_0000UL : 0x8000_0000UL;
 
-        for (long i = 0, thunkOffset = intOff; thunkOffset + ptr <= pe.Length;
+        for (long i = 0, thunkOffset = intOff; i < maxThunks && thunkOffset + ptr <= pe.Length;
              i++, thunkOffset += ptr)
         {
             int thunkOff = (int)thunkOffset;

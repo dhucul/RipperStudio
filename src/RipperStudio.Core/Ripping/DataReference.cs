@@ -59,9 +59,14 @@ public sealed class DataReference
     /// <summary>Explicit label override; when null an auto label is derived from <see cref="Kind"/>.</summary>
     public string? CustomLabel { get; set; }
 
-    public string Label => CustomLabel ?? AutoLabel();
+    public string Label => LabelFor(Kind);
 
-    private string AutoLabel() => Kind switch
+    /// <summary>The label this reference would carry under <paramref name="kind"/>. Lets a
+    /// consumer that snapshotted <see cref="Kind"/> keep its label and its data definition in
+    /// agreement even if the UI reclassifies the reference meanwhile.</summary>
+    public string LabelFor(DataRefKind kind) => CustomLabel ?? AutoLabel(kind);
+
+    private string AutoLabel(DataRefKind kind) => kind switch
     {
         DataRefKind.String => "a" + SanitizeString(PreviewString(24)),
         DataRefKind.WideString => "w" + SanitizeString(PreviewWideString(24)),
@@ -127,9 +132,14 @@ public sealed class DataReference
     public string ToAsm() => ToAsm(Label);
 
     /// <summary>Render with an externally-resolved (deduplicated) label.</summary>
-    public string ToAsm(string label)
+    public string ToAsm(string label) => ToAsm(label, Kind);
+
+    /// <summary>Render under an explicitly supplied <paramref name="kind"/> rather than the live
+    /// <see cref="Kind"/>, so an export can't emit a label derived from one classification
+    /// alongside a directive derived from another.</summary>
+    public string ToAsm(string label, DataRefKind kind)
     {
-        return Kind switch
+        return kind switch
         {
             DataRefKind.String => StringToAsm(label, 4096),
             DataRefKind.WideString => WideToAsm(label, 1024),
