@@ -59,6 +59,7 @@ public static class RipFormatter
         var names = new Dictionary<ulong, string>();
         foreach (var (va, sym) in rip.Symbols) names[va] = sym.Name;
         foreach (var (va, label) in BuildDataLabels(rip, kinds)) names[va] = label;
+        foreach (var (va, label) in BuildImportSlotLabels(rip, kinds)) names[va] = label;
         return names;
     }
 
@@ -93,6 +94,22 @@ public static class RipFormatter
         return result;
     }
 
+    /// <summary>IAT storage is distinct from the external procedure it initially points to.</summary>
+    public static Dictionary<ulong, string> BuildImportSlotLabels(
+        RipResult rip, IReadOnlyDictionary<ulong, DataRefKind>? kinds = null)
+    {
+        var used = new HashSet<string>(rip.Symbols.Values.Select(s => s.Name), StringComparer.OrdinalIgnoreCase);
+        used.UnionWith(BuildDataLabels(rip, kinds).Values);
+        var slots = new Dictionary<ulong, string>();
+        foreach (var import in rip.Symbols.Values.Where(s => s.Kind == SymbolKind.Import).OrderBy(s => s.Va))
+        {
+            string stem = $"iat_{import.Va:X}", name = stem;
+            for (int suffix = 0; !used.Add(name); suffix++) name = $"{stem}_{suffix}";
+            slots[import.Va] = name;
+        }
+        return slots;
+    }
+
     public static MasmFormatter Create(IReadOnlyDictionary<ulong, string> names, bool signedImmediates = false)
     {
         var f = new MasmFormatter(new RipSymbolResolver(names));
@@ -120,57 +137,17 @@ public static class RipFormatter
 
     /// <summary>The target VA of a direct jmp/jcc/call, or null for indirect/non-branch flow.</summary>
     internal static ulong? DirectBranchTarget(in Instruction instr) =>
-        instr.FlowControl is FlowControl.Call or FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
+        instr.FlowControl is FlowControl.Call or FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch or FlowControl.XbeginXabortXend
             && instr.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64
             ? instr.NearBranchTarget
             : null;
 
-    /// <summary>
-    /// Format one instruction, caching the text on the instruction. Indirect
-    /// call/jmp through an import IAT slot is rewritten from
-    /// <c>call qword ptr [Name]</c> to a direct <c>call Name</c> so it reassembles
-    /// cleanly against the <c>externdef Name:proc</c> stubs.
-    /// </summary>
+    /// <summary>Format using the caller's renderer configuration without mutating the result.</summary>
     public static string FormatInstruction(
         MasmFormatter formatter, RippedInstruction insn, RipResult rip, StringOutput output)
     {
-        string text;
-        if (TryGetImportThunk(insn.Instruction, rip, out string name, out bool isJmp))
-            text = $"{(isJmp ? "jmp" : "call")} {name}";
-        else
-        {
-            formatter.Format(insn.Instruction, output);
-            text = output.ToStringAndReset();
-        }
-        insn.Text = text;
-        return text;
-    }
-
-    /// <summary>True if the instruction is an indirect call/jmp through an import slot.</summary>
-    private static bool TryGetImportThunk(in Instruction instr, RipResult rip, out string name, out bool isJmp)
-    {
-        name = "";
-        isJmp = false;
-        if (instr.Mnemonic != Mnemonic.Call && instr.Mnemonic != Mnemonic.Jmp) return false;
-        if (instr.FlowControl != FlowControl.IndirectCall && instr.FlowControl != FlowControl.IndirectBranch)
-            return false;
-        if (instr.OpCount != 1 || instr.Op0Kind != OpKind.Memory) return false;
-
-        ulong addr;
-        if (instr.IsIPRelativeMemoryOperand)
-            addr = instr.IPRelativeMemoryAddress;
-        else if (instr.MemoryBase == Register.None && instr.MemoryIndex == Register.None)
-            addr = instr.MemoryDisplacement64;
-        else
-            return false;
-
-        if (rip.Symbols.TryGetValue(addr, out var sym) && sym.Kind == SymbolKind.Import)
-        {
-            name = sym.Name;
-            isJmp = instr.Mnemonic == Mnemonic.Jmp;
-            return true;
-        }
-        return false;
+        formatter.Format(insn.Instruction, output);
+        return output.ToStringAndReset();
     }
 
     /// <summary>

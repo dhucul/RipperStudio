@@ -90,6 +90,9 @@ public sealed class AsmExporter
         sb.AppendLine($"; Ripped     : {rip.InstructionCount} instructions, {rip.DataReferences.Count} data refs");
         sb.AppendLine("; Note       : endpoints/imports below are stubs -- repoint them at your own");
         sb.AppendLine(";              code (e.g. the original sprintf -> wsprintfA) before assembling.");
+        sb.AppendLine("; Assembly success checks syntax, not runtime equivalence. Review unresolved");
+        sb.AppendLine("; indirect transfers, pointer data and relocation dependencies before use.");
+        foreach (string warning in rip.Warnings) sb.AppendLine("; Trace warning: " + warning);
         sb.AppendLine(";==============================================================================");
         sb.AppendLine();
 
@@ -206,19 +209,12 @@ public sealed class AsmExporter
         IReadOnlyDictionary<ulong, string> labels,
         IReadOnlyDictionary<ulong, DataRefKind> kinds)
     {
-        if (rip.DataReferences.Count == 0) return;
+        var slots = RipFormatter.BuildImportSlotLabels(rip, kinds);
+        if (rip.DataReferences.Count == 0 && slots.Count == 0) return;
         sb.AppendLine(".data");
-        const int maxRefs = 8; // a hot datum can be referenced hundreds of times; cap the
-                               // comment so the line stays under MASM's 512-char limit (A2039).
-        foreach (var d in rip.DataReferences)
-        {
-            var refs = d.ReferencedFrom;
-            string from = string.Join(", ", refs.Take(maxRefs).Select(v => $"0x{v:X}"));
-            if (refs.Count > maxRefs) from += $", +{refs.Count - maxRefs} more";
-            var kind = kinds.TryGetValue(d.Va, out var k) ? k : d.Kind;
-            string label = labels.TryGetValue(d.Va, out var l) ? l : d.LabelFor(kind);
-            sb.AppendLine($"{d.ToAsm(label, kind)}   ; ref'd from {from}");
-        }
+        foreach (var (va, label) in slots)
+            sb.AppendLine($"{label} {(_pe.Is64Bit ? "dq" : "dd")} offset {rip.Symbols[va].Name}");
+        DataLayout.Write(sb, rip, labels, kinds);
         sb.AppendLine();
     }
 
@@ -242,8 +238,10 @@ public sealed class AsmExporter
 
         var stringComments = RipFormatter.BuildStringComments(rip);
         var output = new StringOutput();
-        foreach (var insn in rip.InstructionsInFlowOrder())
+        var ordered = rip.InstructionsInFlowOrder();
+        for (int i = 0; i < ordered.Count; i++)
         {
+            var insn = ordered[i];
             if (rip.Symbols.TryGetValue(insn.Va, out var sym) &&
                 sym.Kind is SymbolKind.Start or SymbolKind.Loc or SymbolKind.Sub)
             {
@@ -255,6 +253,14 @@ public sealed class AsmExporter
             string line = $"        {text,-32} ; {insn.Va:X8}  {insn.HexBytes}";
             if (stringComments.TryGetValue(insn.Va, out var note)) line += "  " + note;
             sb.AppendLine(line);
+            if (InstructionFlow.HasFallThrough(insn.Instruction) &&
+                (i + 1 == ordered.Count || ordered[i + 1].Va != insn.Instruction.NextIP))
+            {
+                ulong next = insn.Instruction.NextIP;
+                if (!rip.Symbols.TryGetValue(next, out var successor))
+                    throw new InvalidOperationException($"Missing fall-through symbol at 0x{next:X}.");
+                sb.AppendLine($"        jmp {successor.Name} ; preserve fall-through to 0x{next:X}");
+            }
         }
     }
 }

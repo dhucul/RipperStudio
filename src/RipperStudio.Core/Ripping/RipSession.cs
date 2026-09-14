@@ -60,8 +60,13 @@ public sealed class RipSession : IDisposable
     public string ExportAsm(RipResult rip) => new AsmExporter(Pe, Imports).Export(rip, SourcePath);
 
     /// <summary>Assemble the generated .asm with MASM to verify the rip reassembles.</summary>
-    public ReassemblyResult CheckReassembly(RipResult rip, string? assemblerOverride = null) =>
-        Reassembler.Check(ExportAsm(rip), Is64Bit, assemblerOverride);
+    public ReassemblyResult CheckReassembly(RipResult rip, string? assemblerOverride = null, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        string asm = ExportAsm(rip);
+        token.ThrowIfCancellationRequested();
+        return Reassembler.Check(asm, Is64Bit, assemblerOverride, token: token);
+    }
 
     /// <summary>The ripped instruction bytes, concatenated in VA order (for a .bin dump).</summary>
     public byte[] ExportBytes(RipResult rip) => ByteExporter.RawBytes(rip);
@@ -70,7 +75,8 @@ public sealed class RipSession : IDisposable
     public string ExportCArray(RipResult rip) => ByteExporter.CArray(rip, SourcePath);
 
     /// <summary>Re-encode every ripped instruction and verify it reproduces the original bytes.</summary>
-    public RoundTripResult VerifyRoundTrip(RipResult rip) => RoundTripVerifier.Verify(rip, Pe.Bitness);
+    public RoundTripResult VerifyRoundTrip(RipResult rip, CancellationToken token = default) =>
+        RoundTripVerifier.Verify(rip, Pe.Bitness, token);
 
     public void Dispose() => Pe.Dispose();
 }

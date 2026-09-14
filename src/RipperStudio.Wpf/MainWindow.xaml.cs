@@ -50,7 +50,9 @@ public partial class MainWindow : Window
     private ulong? _retraceKeepSite;
     private int _traceCount;
     private long _sessionGeneration;
-    private int _sessionReadOperations;
+    private readonly OperationTracker _operations = new();
+    private readonly CancellationTokenSource _closingCts = new();
+    private bool _closeApproved;
     private bool _closing;
 
     private RipSession? _session;
@@ -322,7 +324,7 @@ public partial class MainWindow : Window
 
     // ---- Step 2: Browse / load ----
 
-    private void OnBrowse(object sender, RoutedEventArgs e)
+    private async void OnBrowse(object sender, RoutedEventArgs e)
     {
         var dlg = new OpenFileDialog
         {
@@ -333,7 +335,9 @@ public partial class MainWindow : Window
 
         try
         {
-            ReplaceSession(RipSession.Load(dlg.FileName), dlg.FileName);
+            var loaded = await LoadSessionAsync(dlg.FileName);
+            if (_closing) { loaded?.Dispose(); return; }
+            if (loaded is not null) ReplaceSession(loaded, dlg.FileName);
         }
         catch (Exception ex)
         {
@@ -344,9 +348,24 @@ public partial class MainWindow : Window
 
     }
 
+    private async Task<RipSession?> LoadSessionAsync(string path)
+    {
+        if (_closing || _operations.Count != 0) return null;
+        using var operation = _operations.TryBegin("Load");
+        if (operation is null) return null;
+        UpdateOperationControls();
+        try
+        {
+            var session = await Task.Run(() => RipSession.Load(path));
+            if (_closing) { session.Dispose(); return null; }
+            return session;
+        }
+        finally { operation.Dispose(); UpdateOperationControls(); }
+    }
+
     private void ReplaceSession(RipSession session, string path)
     {
-        if (_tracing || _sessionReadOperations != 0)
+        if (_tracing || _operations.Count != 0)
         {
             session.Dispose();
             throw new InvalidOperationException("Wait for the current background operation to finish.");
@@ -374,6 +393,16 @@ public partial class MainWindow : Window
     {
         FilePath.Text = path;
         _rip = null;
+        _callSites.Clear();
+        _retracePending = false;
+        _retraceKeepSite = null;
+        _retraceIdle = Task.CompletedTask;
+        _traceCount = 0;
+        _callMode = CallFollowMode.Recursive;
+        RecursiveRadio.IsChecked = true;
+        EndpointVaBox.Clear();
+        StopAfterVaBox.Clear();
+        GotoBox.Clear();
         _instrByVa = [];            // these belong to the previous session's (disposed) PeFile
         RenderDisassembly();        // clears the listing + navigation maps/history (rip is null)
         _dataRefs.Clear();
@@ -402,6 +431,7 @@ public partial class MainWindow : Window
             StartVaBox.Text = (_addrMode == AddrMode.Rva
                 ? _session.Pe.AddressOfEntryPoint
                 : _session.EntryPointVa).ToString("X");
+        else StartVaBox.Clear();
         UpdateStartEcho();
 
         LoadSummary.Text = $"{_session.KindName} · {_session.SectionCount:X2}h sections · {_session.ImportCount:X}h imports";
@@ -550,6 +580,8 @@ public partial class MainWindow : Window
             RecursiveRadio.IsChecked = true; // guarded no-op
             RunTrace(verbose: false);
             DataSearchBox.Text = "Log";
+            _dataFilterTimer?.Stop();
+            _dataRefsView.Refresh();
             if (_dataRefsView.Cast<DataReference>().FirstOrDefault() is { } first)
             {
                 DataRefList.SelectedItem = first;
@@ -764,18 +796,10 @@ public partial class MainWindow : Window
         Log($"Trace #{++_traceCount} from 0x{rip.StartVa:X} ({rip.Request.Identifier}) [{_callMode}]: " +
             $"{rip.InstructionCount} instructions, {rip.DataReferences.Count} data refs, " +
             $"{rip.CallSites.Count} calls ({followed} followed).");
-        if (verbose)
-        {
-            foreach (var w in rip.Warnings) Log($"  · {w}");
-            LogLine();
-        }
-
-        bool exportable = rip.InstructionCount > 0;
-        SaveButton.IsEnabled = exportable;
-        CheckButton.IsEnabled = exportable;
-        RepointButton.IsEnabled = exportable;
-        ExportBytesButton.IsEnabled = exportable;
-        VerifyBytesButton.IsEnabled = exportable;
+        foreach (var w in rip.Warnings.Take(40)) Log($"  · {w}");
+        if (rip.Warnings.Count > 40) Log($"  · {rip.Warnings.Count - 40} more warnings (included in assembly export).");
+        if (verbose) LogLine();
+        UpdateOperationControls();
     }
 
     /// <summary>Synchronous trace — project restore and the scripted <c>--demo</c> steps, which
@@ -798,10 +822,12 @@ public partial class MainWindow : Window
     /// </summary>
     private async Task<bool> RunTraceAsync(bool verbose)
     {
-        if (_session is null || _tracing) return false;
+        if (_session is null || _tracing || _closing || _operations.IsBusy("Load")) return false;
         var request = BuildTraceRequest();
         if (request is null) return false;
 
+        using var operation = _operations.TryBegin("Trace");
+        if (operation is null) return false;
         _traceCts = new CancellationTokenSource();
         var cts = _traceCts;
         var token = cts.Token;
@@ -823,45 +849,16 @@ public partial class MainWindow : Window
         }
         finally
         {
+            operation.Dispose();
             SetTracing(false);
             cts.Dispose();
             if (ReferenceEquals(_traceCts, cts)) _traceCts = null;
-            TryDisposeSessionOnClose();
+            UpdateOperationControls();
         }
     }
 
     /// <summary>Start trace button: runs the trace off the UI thread so it stays responsive and stoppable.</summary>
-    private async void OnStartTrace(object sender, RoutedEventArgs e)
-    {
-        if (_session is null || _tracing) return;
-        var request = BuildTraceRequest();
-        if (request is null) return;
-
-        _traceCts = new CancellationTokenSource();
-        var cts = _traceCts;
-        var token = cts.Token;
-        var session = _session;
-        long generation = _sessionGeneration;
-        SetTracing(true);
-        try
-        {
-            var rip = await Task.Run(() => session.Trace(request, token));
-            if (_closing || generation != _sessionGeneration || !ReferenceEquals(session, _session))
-                return;
-            ProcessTraceResult(rip, verbose: true); // partial result if it was stopped
-        }
-        catch (Exception ex)
-        {
-            if (!_closing) Log($"! Trace failed: {ex.Message}");
-        }
-        finally
-        {
-            SetTracing(false);
-            cts.Dispose();
-            if (ReferenceEquals(_traceCts, cts)) _traceCts = null;
-            TryDisposeSessionOnClose();
-        }
-    }
+    private async void OnStartTrace(object sender, RoutedEventArgs e) => await RunTraceAsync(verbose: true);
 
     private void OnStopRip(object sender, RoutedEventArgs e) => _traceCts?.Cancel();
 
@@ -898,41 +895,24 @@ public partial class MainWindow : Window
         RemoveStopAfterButton.IsEnabled = !tracing;
         CallsGroup.IsEnabled = !tracing;
         SaveProjectButton.IsEnabled = !tracing && _session is not null;
-        bool exportable = !tracing && _rip is { InstructionCount: > 0 };
-        SaveButton.IsEnabled = exportable;
-        CheckButton.IsEnabled = exportable;
+        UpdateOperationControls();
+    }
+
+    private void UpdateOperationControls()
+    {
+        bool idleInput = !_closing && !_tracing && !_operations.IsBusy("Load");
+        bool exportable = idleInput && _rip is { InstructionCount: > 0 };
+        bool writing = _operations.IsBusy("FileWrite");
+        TraceButton.IsEnabled = idleInput && _session is not null;
+        SaveButton.IsEnabled = exportable && !writing;
+        ExportBytesButton.IsEnabled = exportable && !writing;
+        SaveProjectButton.IsEnabled = idleInput && _session is not null && !writing;
+        CheckButton.IsEnabled = exportable && !_operations.IsBusy("Reassembly");
+        VerifyBytesButton.IsEnabled = exportable && !_operations.IsBusy("Verify");
         RepointButton.IsEnabled = exportable;
-        ExportBytesButton.IsEnabled = exportable;
-        VerifyBytesButton.IsEnabled = exportable;
-        UpdateSessionSwitchControls();
-    }
-
-    private void BeginSessionRead()
-    {
-        _sessionReadOperations++;
-        UpdateSessionSwitchControls();
-    }
-
-    private void EndSessionRead()
-    {
-        if (_sessionReadOperations > 0) _sessionReadOperations--;
-        UpdateSessionSwitchControls();
-        TryDisposeSessionOnClose();
-    }
-
-    private void UpdateSessionSwitchControls()
-    {
-        bool canSwitch = !_closing && !_tracing && _sessionReadOperations == 0;
+        bool canSwitch = !_closing && _operations.Count == 0 && !_tracing;
         BrowseButton.IsEnabled = canSwitch;
         OpenProjectButton.IsEnabled = canSwitch;
-    }
-
-    private void TryDisposeSessionOnClose()
-    {
-        if (!_closing || _tracing || _sessionReadOperations != 0) return;
-        RipSession? session = _session;
-        _session = null;
-        session?.Dispose();
     }
 
     /// <summary>
@@ -948,8 +928,10 @@ public partial class MainWindow : Window
         if (_retracePending) return;
 
         _retracePending = true;
+        long generation = _sessionGeneration;
         Dispatcher.InvokeAsync(() =>
         {
+            if (generation != _sessionGeneration) return;
             _retracePending = false; // allow toggles made after this point to queue afresh
             ulong? keep = _retraceKeepSite;
             _retraceKeepSite = null;
@@ -976,7 +958,7 @@ public partial class MainWindow : Window
         Dispatcher.InvokeAsync(async () =>
         {
             try { await _retraceIdle; } catch { /* the re-trace already logged its failure */ }
-            then();
+            if (!_closing) then();
         }, DispatcherPriority.Background);
 
     private void ScrollCallIntoView(ulong siteVa)
@@ -1157,7 +1139,7 @@ public partial class MainWindow : Window
 
     private string InstrTextAt(ulong va) =>
         _instrByVa.TryGetValue(va, out var insn)
-            ? (insn.Text.Length > 0 ? insn.Text : _disasmRenderer?.FormatText(insn) ?? "")
+            ? _disasmRenderer?.FormatText(insn) ?? ""
             : "";
 
     // ---- call following (recursive / non-recursive / selected) ----
@@ -1194,7 +1176,7 @@ public partial class MainWindow : Window
     /// </summary>
     private void OnCallChecked(object sender, RoutedEventArgs e)
     {
-        if (_callMode != CallFollowMode.Selected) return; // checkboxes only act in Selected mode
+        if (_closing || _tracing || _callMode != CallFollowMode.Selected) return; // checkboxes only act in Selected mode
         if (sender is not CheckBox { DataContext: CallSiteVm vm } cb) return;
 
         bool nowChecked = cb.IsChecked == true;
@@ -1205,6 +1187,7 @@ public partial class MainWindow : Window
     /// <summary>Record a follow change for one call site and re-trace live (shared by UI + demo).</summary>
     private void ApplyCallFollow(ulong siteVa, bool follow)
     {
+        if (_closing || _tracing || _rip is null || !_rip.CallSites.Any(c => c.SiteVa == siteVa && c.IsInternal)) return;
         if (follow) _followedCallSites.Add(siteVa);
         else _followedCallSites.Remove(siteVa);
         RetraceLive(keepSite: siteVa);
@@ -1228,7 +1211,8 @@ public partial class MainWindow : Window
                 IsInternal = c.IsInternal,
                 IsEndpoint = c.IsEndpoint,
                 Editable = _callMode == CallFollowMode.Selected && c.IsInternal,
-                Followed = c.Followed,
+                Followed = _callMode == CallFollowMode.Selected
+                    ? c.IsInternal && _followedCallSites.Contains(c.SiteVa) : c.Followed,
             });
     }
 
@@ -1315,6 +1299,8 @@ public partial class MainWindow : Window
         // so symbol substitution (e.g. aFormat vs dword_467E00) is up to date.
         DataRefList.Items.Refresh();
         RenderDisassembly();
+        if (DataRefList.SelectedItem is DataReference selected)
+            DataRefsFromView.Text = string.Join("\n", selected.ReferencedFrom.Select(va => $"{va:X8}  {InstrTextAt(va)}"));
         Log($"Processed {_dataRefs.Count} data references; disassembly relabelled.");
     }
 
@@ -1328,111 +1314,74 @@ public partial class MainWindow : Window
 
     private async void OnSaveAsm(object sender, RoutedEventArgs e)
     {
-        if (_session is null || _rip is null) return;
+        if (_closing || _tracing || _operations.IsBusy("Load") || _session is null || _rip is null) return;
+        using var operation = _operations.TryBegin("FileWrite");
+        if (operation is null) return;
         var session = _session;
         var rip = _rip;
-
-        var dlg = new SaveFileDialog
-        {
-            Title = "Save ripped routine",
-            Filter = "Assembly source (*.asm)|*.asm|All files (*.*)|*.*",
-            FileName = $"{rip.Request.Identifier}.asm",
-        };
-        if (dlg.ShowDialog(this) != true) return;
-        string path = dlg.FileName;
-
-        // Formatting every instruction plus dumping the data block is O(rip) work; keep it off
-        // the dispatcher. BeginSessionRead also blocks a session switch until the write lands.
-        BeginSessionRead();
-        SaveButton.IsEnabled = false;
+        UpdateOperationControls();
         try
         {
-            await Task.Run(() => File.WriteAllText(path, session.ExportAsm(rip), Encoding.ASCII));
+            var dlg = new SaveFileDialog
+            {
+                Title = "Save ripped routine", Filter = "Assembly source (*.asm)|*.asm|All files (*.*)|*.*",
+                FileName = $"{rip.Request.Identifier}.asm",
+            };
+            if (dlg.ShowDialog(this) != true) return;
+            string path = dlg.FileName;
+            await Task.Run(() => AtomicFile.WriteAllText(path, session.ExportAsm(rip), Encoding.ASCII));
             if (!_closing) Log($"Saved {Path.GetFileName(path)} ({rip.InstructionCount} instructions).");
         }
-        catch (Exception ex)
-        {
-            if (!_closing) Log($"! Save failed: {ex.Message}");
-        }
-        finally
-        {
-            EndSessionRead();
-            SaveButton.IsEnabled = !_closing && !_tracing && _rip is { InstructionCount: > 0 };
-        }
+        catch (Exception ex) { if (!_closing) Log($"! Save failed: {ex.Message}"); }
+        finally { operation.Dispose(); UpdateOperationControls(); }
     }
 
     private async void OnExportBytes(object sender, RoutedEventArgs e)
     {
-        if (_session is null || _rip is null) return;
+        if (_closing || _tracing || _operations.IsBusy("Load") || _session is null || _rip is null) return;
+        using var operation = _operations.TryBegin("FileWrite");
+        if (operation is null) return;
         var session = _session;
         var rip = _rip;
-
-        var dlg = new SaveFileDialog
-        {
-            Title = "Export ripped bytes",
-            Filter = "C array (*.c)|*.c|C header (*.h)|*.h|Raw binary (*.bin)|*.bin|All files (*.*)|*.*",
-            FileName = $"{rip.Request.Identifier}.c",
-        };
-        if (dlg.ShowDialog(this) != true) return;
-        string path = dlg.FileName;
-        bool raw = path.EndsWith(".bin", StringComparison.OrdinalIgnoreCase);
-
-        BeginSessionRead();
-        ExportBytesButton.IsEnabled = false;
+        UpdateOperationControls();
         try
         {
-            int written = await Task.Run(() =>
+            var dlg = new SaveFileDialog
             {
-                if (raw)
-                {
-                    byte[] bytes = session.ExportBytes(rip);
-                    File.WriteAllBytes(path, bytes);
-                    return bytes.Length;
-                }
-                string text = session.ExportCArray(rip);
-                File.WriteAllText(path, text, Encoding.ASCII);
-                return text.Length;
+                Title = "Export ripped bytes",
+                Filter = "C array (*.c)|*.c|C header (*.h)|*.h|Raw binary (*.bin)|*.bin|All files (*.*)|*.*",
+                FileName = $"{rip.Request.Identifier}.c",
+            };
+            if (dlg.ShowDialog(this) != true) return;
+            string path = dlg.FileName;
+            bool raw = path.EndsWith(".bin", StringComparison.OrdinalIgnoreCase);
+            await Task.Run(() =>
+            {
+                if (raw) AtomicFile.WriteAllBytes(path, session.ExportBytes(rip));
+                else AtomicFile.WriteAllText(path, session.ExportCArray(rip), Encoding.ASCII);
             });
-            if (!_closing)
-                Log(raw
-                    ? $"Exported {written} raw bytes to {Path.GetFileName(path)}."
-                    : $"Exported C array to {Path.GetFileName(path)}.");
+            if (!_closing) Log($"Exported {(raw ? "raw bytes" : "C array")} to {Path.GetFileName(path)}.");
         }
-        catch (Exception ex)
-        {
-            if (!_closing) Log($"! Export bytes failed: {ex.Message}");
-        }
-        finally
-        {
-            EndSessionRead();
-            ExportBytesButton.IsEnabled = !_closing && !_tracing && _rip is { InstructionCount: > 0 };
-        }
+        catch (Exception ex) { if (!_closing) Log($"! Export bytes failed: {ex.Message}"); }
+        finally { operation.Dispose(); UpdateOperationControls(); }
     }
 
     private async void OnVerifyBytes(object sender, RoutedEventArgs e)
     {
-        if (_session is null || _rip is null) return;
+        if (_closing || _tracing || _operations.IsBusy("Load") || _session is null || _rip is null) return;
+        using var operation = _operations.TryBegin("Verify");
+        if (operation is null) return;
         var session = _session;
         var rip = _rip;
-
-        BeginSessionRead();
-        VerifyBytesButton.IsEnabled = false;
+        UpdateOperationControls();
         Log("Verifying round-trip byte-identity (re-encoding each instruction)...");
         try
         {
-            var result = await Task.Run(() => session.VerifyRoundTrip(rip));
-            if (!_closing && ReferenceEquals(session, _session) && ReferenceEquals(rip, _rip))
-                ReportRoundTrip(result);
+            var result = await Task.Run(() => session.VerifyRoundTrip(rip, _closingCts.Token));
+            if (!_closing && ReferenceEquals(session, _session) && ReferenceEquals(rip, _rip)) ReportRoundTrip(result);
         }
-        catch (Exception ex)
-        {
-            if (!_closing) Log($"! Round-trip verify failed: {ex.Message}");
-        }
-        finally
-        {
-            EndSessionRead();
-            VerifyBytesButton.IsEnabled = !_closing && !_tracing && _rip is { InstructionCount: > 0 };
-        }
+        catch (Exception ex) { if (!_closing) Log($"! Round-trip verify failed: {ex.Message}"); }
+        finally { operation.Dispose(); UpdateOperationControls(); }
     }
 
     private void ReportRoundTrip(RoundTripResult r)
@@ -1460,28 +1409,20 @@ public partial class MainWindow : Window
 
     private async void OnCheckReassembly(object sender, RoutedEventArgs e)
     {
-        if (_session is null || _rip is null) return;
+        if (_closing || _tracing || _operations.IsBusy("Load") || _session is null || _rip is null) return;
+        using var operation = _operations.TryBegin("Reassembly");
+        if (operation is null) return;
         var session = _session;
         var rip = _rip;
-
-        BeginSessionRead();
-        CheckButton.IsEnabled = false;
+        UpdateOperationControls();
         Log($"Assembling the rip with {(session.Is64Bit ? "ml64" : "ml")} to verify it reassembles...");
         try
         {
-            var result = await Task.Run(() => session.CheckReassembly(rip));
-            if (!_closing && ReferenceEquals(session, _session) && ReferenceEquals(rip, _rip))
-                ReportReassembly(result);
+            var result = await Task.Run(() => session.CheckReassembly(rip, token: _closingCts.Token));
+            if (!_closing && ReferenceEquals(session, _session) && ReferenceEquals(rip, _rip)) ReportReassembly(result);
         }
-        catch (Exception ex)
-        {
-            if (!_closing) Log($"! Reassembly check failed: {ex.Message}");
-        }
-        finally
-        {
-            EndSessionRead();
-            CheckButton.IsEnabled = !_closing && !_tracing && _rip is { InstructionCount: > 0 };
-        }
+        catch (Exception ex) { if (!_closing) Log($"! Reassembly check failed: {ex.Message}"); }
+        finally { operation.Dispose(); UpdateOperationControls(); }
     }
 
     private void ReportReassembly(ReassemblyResult r)
@@ -1564,26 +1505,27 @@ public partial class MainWindow : Window
 
     private void OnSaveProject(object sender, RoutedEventArgs e)
     {
-        if (_session is null) return;
-        var dlg = new SaveFileDialog
-        {
-            Title = "Save rip project",
-            Filter = $"Rip project (*{RipProjectStore.Extension})|*{RipProjectStore.Extension}|All files (*.*)|*.*",
-            FileName = Path.GetFileNameWithoutExtension(_session.SourcePath) + RipProjectStore.Extension,
-        };
-        if (dlg.ShowDialog(this) != true) return;
+        if (_closing || _tracing || _operations.IsBusy("Load") || _session is null) return;
+        using var operation = _operations.TryBegin("FileWrite");
+        if (operation is null) return;
+        UpdateOperationControls();
         try
         {
+            var dlg = new SaveFileDialog
+            {
+                Title = "Save rip project",
+                Filter = $"Rip project (*{RipProjectStore.Extension})|*{RipProjectStore.Extension}|All files (*.*)|*.*",
+                FileName = Path.GetFileNameWithoutExtension(_session.SourcePath) + RipProjectStore.Extension,
+            };
+            if (dlg.ShowDialog(this) != true) return;
             RipProjectStore.Save(dlg.FileName, CaptureProject());
             Log($"Saved project {Path.GetFileName(dlg.FileName)}.");
         }
-        catch (Exception ex)
-        {
-            Log($"! Save project failed: {ex.Message}");
-        }
+        catch (Exception ex) { Log($"! Save project failed: {ex.Message}"); }
+        finally { operation.Dispose(); UpdateOperationControls(); }
     }
 
-    private void OnOpenProject(object sender, RoutedEventArgs e)
+    private async void OnOpenProject(object sender, RoutedEventArgs e)
     {
         var dlg = new OpenFileDialog
         {
@@ -1594,7 +1536,7 @@ public partial class MainWindow : Window
 
         try
         {
-            ApplyProject(RipProjectStore.Load(dlg.FileName), dlg.FileName);
+            await ApplyProjectAsync(RipProjectStore.Load(dlg.FileName), dlg.FileName);
         }
         catch (Exception ex)
         {
@@ -1629,7 +1571,7 @@ public partial class MainWindow : Window
     }
 
     /// <summary>Load a project's source file and restore every choice, then re-trace.</summary>
-    private void ApplyProject(RipProject project, string projectPath)
+    private async Task ApplyProjectAsync(RipProject project, string projectPath)
     {
         RipProjectStore.Validate(project);
         var addressMode = Enum.Parse<AddrMode>(project.AddrMode, ignoreCase: true);
@@ -1651,7 +1593,10 @@ public partial class MainWindow : Window
         RipSession session;
         try
         {
-            session = RipSession.Load(project.SourcePath);
+            var loaded = await LoadSessionAsync(project.SourcePath);
+            if (loaded is null) return;
+            if (_closing) { loaded.Dispose(); return; }
+            session = loaded;
         }
         catch (Exception ex)
         {
@@ -1660,9 +1605,10 @@ public partial class MainWindow : Window
         }
         if (addressMode == AddrMode.Rva && startVa < session.Pe.ImageBase)
         {
+            ulong imageBase = session.Pe.ImageBase;
             session.Dispose();
             throw new InvalidDataException(
-                $"Project start VA 0x{startVa:X} is below image base 0x{session.Pe.ImageBase:X}.");
+                $"Project start VA 0x{startVa:X} is below image base 0x{imageBase:X}.");
         }
         ReplaceSession(session, project.SourcePath);
 
@@ -1702,23 +1648,39 @@ public partial class MainWindow : Window
 
         Log($"Opened project {Path.GetFileName(projectPath)} " +
             $"({project.Endpoints.Count} endpoint(s), {project.DataKinds.Count} classification(s)).");
-        if (RunTrace(verbose: true)) Log("Project restored.");
+        if (await RunTraceAsync(verbose: true)) Log("Project restored.");
     }
 
     /// <summary>Debug entry used by <c>--openproj</c>: load a .rsproj and restore it.</summary>
-    public void OpenProjectFromPath(string path)
+    public async void OpenProjectFromPath(string path)
     {
-        try { ApplyProject(RipProjectStore.Load(path), path); }
+        try { await ApplyProjectAsync(RipProjectStore.Load(path), path); }
         catch (Exception ex) { Log($"! Open project failed: {ex.Message}"); }
+    }
+
+    protected override async void OnClosing(CancelEventArgs e)
+    {
+        base.OnClosing(e);
+        if (e.Cancel || _closeApproved) return;
+        e.Cancel = true;
+        if (_closing) return;
+        _closing = true;
+        IsEnabled = false;
+        _traceCts?.Cancel();
+        _closingCts.Cancel();
+        _disasmFilterTimer?.Stop();
+        _dataFilterTimer?.Stop();
+        // Keep the window/dispatcher alive until worker tasks AND their cleanup have finished.
+        await _operations.StopAndDrain();
+        _closeApproved = true;
+        _ = Dispatcher.BeginInvoke(new Action(Close));
     }
 
     protected override void OnClosed(EventArgs e)
     {
-        _closing = true;
-        _traceCts?.Cancel();
-        _disasmFilterTimer?.Stop();
-        _dataFilterTimer?.Stop();
-        TryDisposeSessionOnClose();
+        _session?.Dispose();
+        _session = null;
+        _closingCts.Dispose();
         base.OnClosed(e);
     }
 }

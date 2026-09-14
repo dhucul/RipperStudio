@@ -45,9 +45,12 @@ public static class Reassembler
     /// <summary>Assemble <paramref name="asm"/> and report the result.</summary>
     /// <param name="x64">True to use ml64 (PE32+ rips), false for ml (PE32).</param>
     /// <param name="assemblerOverride">Explicit ml/ml64 path; when null it is auto-located.</param>
-    public static ReassemblyResult Check(string asm, bool x64, string? assemblerOverride = null, int timeoutMs = 60000)
+    public static ReassemblyResult Check(string asm, bool x64, string? assemblerOverride = null, int timeoutMs = 60000, CancellationToken token = default)
     {
+        token.ThrowIfCancellationRequested();
+        if (timeoutMs <= 0) throw new ArgumentOutOfRangeException(nameof(timeoutMs));
         string? ml = assemblerOverride ?? FindAssembler(x64);
+        token.ThrowIfCancellationRequested();
         if (ml is null || !File.Exists(ml))
             return ReassemblyResult.NotFound(
                 $"No {(x64 ? "ml64.exe" : "ml.exe")} found. Install the Visual Studio / Build Tools " +
@@ -90,15 +93,17 @@ public static class Reassembler
             p.Start();
             p.BeginOutputReadLine();
             p.BeginErrorReadLine();
-            if (!p.WaitForExit(timeoutMs))
+            var elapsed = Stopwatch.StartNew();
+            while (!p.WaitForExit(100))
             {
-                try { p.Kill(entireProcessTree: true); } catch { /* ignore */ }
-                try { p.WaitForExit(5000); } catch { /* process may still be stuck */ }
+                if (!token.IsCancellationRequested && elapsed.ElapsedMilliseconds < timeoutMs) continue;
+                p.Kill(entireProcessTree: true);
+                p.WaitForExit(); // drain output only after the child has exited
                 return new ReassemblyResult
                 {
                     AssemblerFound = true, AssemblerPath = ml, AsmPath = asmPath,
                     Success = false, ExitCode = -1,
-                    Output = "Assembler timed out.\n" + outSb + errSb,
+                    Output = token.IsCancellationRequested ? "Assembler cancelled." : "Assembler timed out.",
                 };
             }
             p.WaitForExit(); // let the async output handlers drain

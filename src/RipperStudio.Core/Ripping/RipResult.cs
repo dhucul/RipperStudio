@@ -5,7 +5,7 @@ namespace RipperStudio.Core.Ripping;
 /// <summary>Everything the trace produced: code, labels, data refs and diagnostics.</summary>
 public sealed class RipResult
 {
-    public required RipRequest Request { get; init; }
+    public required RipRequestSnapshot Request { get; init; }
 
     /// <summary>Ripped instructions, sorted by VA.</summary>
     public required IReadOnlyList<RippedInstruction> Instructions { get; init; }
@@ -36,8 +36,8 @@ public sealed class RipResult
     /// highest-addressed block (often a jump thunk); this makes the rip read like a function.
     /// <para>
     /// The reorder unit is a <b>fall-through chain</b> — a maximal run of instructions joined
-    /// by fall-through — which is emitted atomically, so no fall-through ever crosses a chain
-    /// boundary and the .asm still assembles. <see cref="Instructions"/> itself stays in VA
+    /// by fall-through. The exporter checks actual successor addresses and emits explicit
+    /// jumps when a gap or overlapping instruction stream breaks a sequential connection. <see cref="Instructions"/> itself stays in VA
     /// order: the byte export (contiguous blob + entry offset) and the VA-keyed navigation
     /// maps rely on that, so only the disassembly view and the .asm use this ordering.
     /// </para>
@@ -50,7 +50,8 @@ public sealed class RipResult
 
         // 1. Partition into fall-through chains. A chain breaks only where the previous
         //    instruction does NOT fall through to the next (a terminator, or a VA gap), so
-        //    reordering whole chains can never break a fall-through.
+        //    ordinary contiguous paths stay together. The exporter reconnects any remaining
+        //    sequential edges, including overlapping instruction streams and excluded exits.
         var chainStart = new List<int>();   // first instruction index of each chain
         var chainOf = new int[n];           // chain id per instruction
         for (int i = 0; i < n; i++)
@@ -120,6 +121,7 @@ public sealed class RipResult
                             else { int u = ChainAtVa(t); if (u >= 0 && !emitted[u]) primary = u; }
                             break;
                         case FlowControl.ConditionalBranch:
+                        case FlowControl.XbeginXabortXend:
                             if (functionStarts.Contains(t) && t != fva) QueueFunction(t);
                             else { int u = ChainAtVa(t); if (u >= 0 && !emitted[u]) branchOff.Add(u); }
                             break;
@@ -142,8 +144,7 @@ public sealed class RipResult
     /// and a is a fall-through-type instruction (not a ret/jmp/indirect/int).</summary>
     private static bool FallsThroughTo(RippedInstruction a, RippedInstruction b) =>
         b.Va == a.Va + (ulong)a.Length &&
-        a.Instruction.FlowControl is FlowControl.Next or FlowControl.Call
-            or FlowControl.ConditionalBranch or FlowControl.IndirectCall;
+        InstructionFlow.HasFallThrough(a.Instruction);
 
     private static bool IsDirectNear(in Instruction ins) =>
         ins.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64;

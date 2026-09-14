@@ -49,7 +49,21 @@ try {
     if (-not $win) { throw "Application window was not found through UI Automation." }
 
     $cbCond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::CheckBox)
-    $cbs = $win.FindAll($TS::Descendants, $cbCond)
+    $callListCondition = New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, 'CallList')
+    $callList = $win.FindFirst($TS::Descendants, $callListCondition)
+    if (-not $callList) { throw "Call list was not found through UI Automation." }
+    $logCondition = New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, 'MessageLog')
+    $messageLog = $win.FindFirst($TS::Descendants, $logCondition)
+    if (-not $messageLog) { throw "Message log was not found through UI Automation." }
+    function Read-TraceNumber {
+        $value = $messageLog.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+        $traces = [regex]::Matches($value, 'Trace #(\d+)')
+        if ($traces.Count -eq 0) { return 0 }
+        return [int]$traces[$traces.Count - 1].Groups[1].Value
+    }
+    $beforeTrace = Read-TraceNumber
+    if ($beforeTrace -eq 0) { throw "Initial trace did not complete." }
+    $cbs = $callList.FindAll($TS::Descendants, $cbCond)
     Write-Output "found $($cbs.Count) checkbox(es) in window"
 
     $toggled = $false
@@ -65,9 +79,15 @@ try {
     }
     if (-not $toggled) { throw "No enabled, unchecked call-follow checkbox was available to toggle." }
 
-    Start-Sleep -Seconds 2
-    $p.Refresh()
-    if ($p.HasExited) { throw "Application exited after the toggle." }
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    do {
+        Start-Sleep -Milliseconds 200
+        $p.Refresh()
+        if ($p.HasExited) { throw "Application exited after the toggle." }
+        $afterTrace = Read-TraceNumber
+    } while ($afterTrace -le $beforeTrace -and [DateTime]::UtcNow -lt $deadline)
+    if ($afterTrace -le $beforeTrace) { throw "Toggling a call did not complete a new trace within 30 seconds." }
+    Write-Output "call-follow retrace completed: #$beforeTrace -> #$afterTrace"
     [Cap]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
     Start-Sleep -Milliseconds 500
     $bmp = [Cap]::Grab($p.MainWindowHandle)

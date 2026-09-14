@@ -219,11 +219,11 @@ static int RunRoundTrip(string[] args)
     Console.WriteLine("== Round-trip byte-identity (decode -> re-encode -> compare) ==");
     int fails = 0;
 
-    void Run(string label, string path)
+    void Run(string label, string path, ulong? requestedStart = null)
     {
         if (!File.Exists(path)) { Console.WriteLine($"  {label,-8} (missing)"); return; }
         using var s = RipSession.Load(path);
-        ulong start = PickStart(s);
+        ulong start = requestedStart ?? PickStart(s);
         var rip = s.Trace(new RipRequest { StartVa = start, Identifier = "Keygen", MaxInstructions = 5000 });
         var r = s.VerifyRoundTrip(rip);
         Console.WriteLine($"  {label,-8} {r.Identical,5}/{r.Total,-5} byte-identical ({r.Percent,5:N1}%), {r.Mismatches.Count} mismatch(es)");
@@ -239,7 +239,7 @@ static int RunRoundTrip(string[] args)
             Console.Error.WriteLine($"Target not found: {args[0]}");
             return 1;
         }
-        Run(Path.GetFileName(args[0]), args[0]);
+        Run(Path.GetFileName(args[0]), args[0], args.Length > 1 ? ParseHex(args[1]) : null);
     }
     else
     {
@@ -269,14 +269,14 @@ static int RunMemTest(string[] args)
     long fileSize = new FileInfo(target).Length;
     GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
     long before = GC.GetTotalMemory(true);
-    using var s = RipSession.Load(target); // memory-map only, no rip
+    using var s = RipSession.Load(target); // private file-backed snapshot, no rip
     long afterLoad = GC.GetTotalMemory(true);
     GC.KeepAlive(s);
 
     Console.WriteLine($"== Managed heap after load (no rip): {Path.GetFileName(target)} ==");
     Console.WriteLine($"  file size          : {fileSize,12:N0} bytes ({fileSize / 1024.0 / 1024:N1} MB)");
     Console.WriteLine($"  managed heap delta : {afterLoad - before,12:N0} bytes ({(afterLoad - before) / 1024.0:N1} KB)");
-    Console.WriteLine("  (memory-mapped: the file is not copied into the managed heap)");
+    Console.WriteLine("  (a private file-backed snapshot is mapped; the file is not copied into the managed heap)");
     return 0;
 }
 

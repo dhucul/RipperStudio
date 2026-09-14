@@ -27,25 +27,29 @@ public sealed class PeFile : IDisposable
     }
 
     /// <summary>
-    /// Memory-map the file read-only so only the touched pages stay resident — the ripper
-    /// reads small slices, so a large target needn't sit fully in the managed heap.
-    /// The owning ripping session disposes the mapping after all work using it completes.
+    /// Copy under a read lease, then map the private snapshot. Lazy reads stay consistent
+    /// even if the original file is patched or rebuilt later. The OS deletes the snapshot
+    /// when its owning mapping closes; copying uses a bounded buffer, not a full heap copy.
     /// </summary>
     public static PeFile Load(string path)
     {
-        long length = new FileInfo(path).Length;
+        using var source = new FileStream(path, FileMode.Open, FileAccess.Read,
+            FileShare.Read | FileShare.Delete);
+        long length = source.Length;
         if (length < 0x40) throw new PeException("File too small to be a PE image.");
         if (length > int.MaxValue)
             throw new PeException("PE images larger than 2 GiB are not supported.");
 
-        // Share read/write/delete so we don't lock the target while it's open.
-        var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete);
+        string snapshotPath = Path.Combine(Path.GetTempPath(), $"RipperStudio_image_{Guid.NewGuid():N}.tmp");
+        var snapshot = new FileStream(snapshotPath, FileMode.CreateNew, FileAccess.ReadWrite,
+            FileShare.Read, 81920, FileOptions.DeleteOnClose | FileOptions.RandomAccess);
         MemoryMappedFile? mmf = null;
         MemoryMappedViewAccessor? view = null;
         try
         {
-            mmf = MemoryMappedFile.CreateFromFile(stream, mapName: null, capacity: 0,
+            source.CopyTo(snapshot);
+            snapshot.Flush();
+            mmf = MemoryMappedFile.CreateFromFile(snapshot, mapName: null, capacity: 0,
                 MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: false);
             view = mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
             return new PeFile(mmf, view, checked((int)length));
@@ -54,7 +58,7 @@ public sealed class PeFile : IDisposable
         {
             view?.Dispose();
             if (mmf is not null) mmf.Dispose();
-            else stream.Dispose();
+            else snapshot.Dispose();
             throw;
         }
     }
@@ -223,23 +227,23 @@ public sealed class PeFile : IDisposable
     /// <summary>Read up to <paramref name="count"/> bytes at a VA, clamped to the image.</summary>
     public byte[] ReadBytesAtVa(ulong va, int count)
     {
-        if (count <= 0 || !TryVaToRva(va, out uint rva)) return [];
-        int off = RvaToOffset(rva);
-        if (off < 0) return [];
+        if (count <= 0) return [];
+        int available = FileBackedBytesAvailable(va);
+        return available == 0 ? [] : ReadBytes(VaToOffset(va), Math.Min(count, available));
+    }
 
-        int available;
+    internal int FileBackedBytesAvailable(ulong va)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (!TryVaToRva(va, out uint rva)) return 0;
+        int off = RvaToOffset(rva);
+        if (off < 0) return 0;
         if (rva < SizeOfHeaders)
-        {
-            available = (int)Math.Min((ulong)(_length - off), SizeOfHeaders - rva);
-        }
-        else
-        {
-            PeSection? section = FindSectionByRva(rva);
-            if (section is null || !section.ContainsFileBackedRva(rva)) return [];
-            available = (int)Math.Min((ulong)(_length - off),
-                section.SizeOfRawData - (rva - section.VirtualAddress));
-        }
-        return ReadBytes(off, Math.Min(count, available));
+            return (int)Math.Min((ulong)(_length - off), SizeOfHeaders - rva);
+        PeSection? section = FindSectionByRva(rva);
+        if (section is null || !section.ContainsFileBackedRva(rva)) return 0;
+        return (int)Math.Min((ulong)(_length - off),
+            section.SizeOfRawData - (rva - section.VirtualAddress));
     }
 
     public uint ReadU32AtVa(ulong va)
@@ -309,6 +313,12 @@ public sealed class PeFile : IDisposable
         ushort magic = OptionalMagic;
         if (magic != 0x10B && magic != 0x20B)
             throw new PeException($"Unsupported optional header magic 0x{magic:X}.");
+
+        if (Machine is not (MachineType.I386 or MachineType.Amd64))
+            throw new PeException($"Unsupported architecture {ArchName}; only x86 and x64 are supported.");
+        if ((Machine == MachineType.I386 && magic != 0x10B) ||
+            (Machine == MachineType.Amd64 && magic != 0x20B))
+            throw new PeException("Machine architecture does not match the optional header.");
 
         int minimumOptionalSize = magic == 0x20B ? 112 : 96;
         if (SizeOfOptionalHeader < minimumOptionalSize ||

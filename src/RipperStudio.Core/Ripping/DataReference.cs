@@ -56,6 +56,9 @@ public sealed class DataReference
     /// <summary>How many bytes <see cref="Bytes"/> mode dumps (default 16).</summary>
     public int ByteCount { get; set; } = 16;
 
+    /// <summary>Largest statically known memory access starting at this address (LEA is not a read).</summary>
+    public int MinimumByteCount { get; internal set; }
+
     /// <summary>Explicit label override; when null an auto label is derived from <see cref="Kind"/>.</summary>
     public string? CustomLabel { get; set; }
 
@@ -139,6 +142,8 @@ public sealed class DataReference
     /// alongside a directive derived from another.</summary>
     public string ToAsm(string label, DataRefKind kind)
     {
+        // Validate before emitting: operand-size overrides must not hide undersized storage.
+        _ = ExportBytes(kind);
         return kind switch
         {
             DataRefKind.String => StringToAsm(label, 4096),
@@ -148,6 +153,44 @@ public sealed class DataReference
             DataRefKind.Bytes => $"{label,-16} db {BytesList(ByteCount)}",
             _ => $"{label,-16} dd 0",
         };
+    }
+
+    /// <summary>The exact storage selected by the classification, including string terminators.</summary>
+    internal byte[] ExportBytes(DataRefKind kind)
+    {
+        byte[] bytes;
+        switch (kind)
+        {
+            case DataRefKind.String:
+                var ascii = ReadAsciiBytes(4096, out bool asciiTerminated);
+                if (!asciiTerminated) throw new InvalidDataException($"String at 0x{Va:X} is unterminated or exceeds 4096 bytes.");
+                bytes = new byte[ascii.Length + 1];
+                ascii.CopyTo(bytes, 0);
+                break;
+            case DataRefKind.WideString:
+                var wide = ReadWideChars(1024, out bool wideTerminated);
+                if (!wideTerminated) throw new InvalidDataException($"Wide string at 0x{Va:X} is unterminated or exceeds 1024 code units.");
+                bytes = new byte[(wide.Count + 1) * 2];
+                for (int i = 0; i < wide.Count; i++)
+                {
+                    bytes[2 * i] = (byte)wide[i];
+                    bytes[2 * i + 1] = (byte)(wide[i] >> 8);
+                }
+                break;
+            case DataRefKind.Dword: bytes = BitConverter.GetBytes(ReadDword()); break;
+            case DataRefKind.Qword: bytes = BitConverter.GetBytes(ReadQword()); break;
+            case DataRefKind.Bytes:
+                int count = ByteCount;
+                if (count <= 0 || !_pe.IsImageRangeVa(Va, count))
+                    throw new InvalidDataException($"Invalid byte extent at 0x{Va:X}: {count}.");
+                bytes = IsVirtualZeroFill() ? new byte[count] : _pe.ReadBytesAtVa(Va, count);
+                if (bytes.Length != count) throw new InvalidDataException($"Only {bytes.Length} of {count} requested bytes exist at 0x{Va:X}.");
+                break;
+            default: throw new InvalidDataException($"Unknown classification {kind} at 0x{Va:X}.");
+        }
+        if (bytes.Length < MinimumByteCount)
+            throw new InvalidDataException($"{LabelFor(kind)} at 0x{Va:X} defines {bytes.Length} bytes, but an instruction accesses {MinimumByteCount}. Select a larger data type or byte extent.");
+        return bytes;
     }
 
     /// <summary>

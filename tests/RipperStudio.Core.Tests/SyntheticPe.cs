@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.IO;
 using RipperStudio.Core.Pe;
 
 namespace RipperStudio.Core.Tests;
@@ -14,6 +15,7 @@ internal sealed class SyntheticPe : IDisposable
     }
 
     public PeFile Pe { get; }
+    public string SourcePath => _path;
     public const ulong ImageBase = 0x0040_0000;
 
     public static SyntheticPe Create(
@@ -23,12 +25,14 @@ internal sealed class SyntheticPe : IDisposable
         ushort sectionCount = 1,
         uint sectionRva = 0x1000,
         uint importDirectoryRva = 0,
-        uint importDirectorySize = 0)
+        uint importDirectorySize = 0,
+        bool x64 = false,
+        ushort? machine = null)
     {
         const int peOffset = 0x80;
         const int optionalOffset = peOffset + 24;
-        const int optionalSize = 0xE0;
-        const int sectionOffset = optionalOffset + optionalSize;
+        int optionalSize = x64 ? 0xF0 : 0xE0;
+        int sectionOffset = optionalOffset + optionalSize;
         const int rawOffset = 0x200;
         int fileLength = Math.Max(rawOffset + rawData.Length, sectionOffset + 40);
         var image = new byte[fileLength];
@@ -38,22 +42,24 @@ internal sealed class SyntheticPe : IDisposable
         WriteU32(image, 0x3C, peOffset);
         image[peOffset] = (byte)'P';
         image[peOffset + 1] = (byte)'E';
-        WriteU16(image, peOffset + 4, 0x14C); // IMAGE_FILE_MACHINE_I386
+        WriteU16(image, peOffset + 4, machine ?? (ushort)(x64 ? 0x8664 : 0x14C));
         WriteU16(image, peOffset + 6, sectionCount);
-        WriteU16(image, peOffset + 20, optionalSize);
+        WriteU16(image, peOffset + 20, (ushort)optionalSize);
         WriteU16(image, peOffset + 22, 0x0102);
 
-        WriteU16(image, optionalOffset, 0x10B); // PE32
+        WriteU16(image, optionalOffset, (ushort)(x64 ? 0x20B : 0x10B));
         WriteU32(image, optionalOffset + 16, sectionRva); // entry RVA
-        WriteU32(image, optionalOffset + 28, (uint)ImageBase);
+        if (x64) BinaryPrimitives.WriteUInt64LittleEndian(image.AsSpan(optionalOffset + 24), ImageBase);
+        else WriteU32(image, optionalOffset + 28, (uint)ImageBase);
         WriteU32(image, optionalOffset + 32, 0x1000); // section alignment
         WriteU32(image, optionalOffset + 36, 0x200); // file alignment
         WriteU32(image, optionalOffset + 56, 0x2000); // size of image
         WriteU32(image, optionalOffset + 60, 0x200); // size of headers
         WriteU16(image, optionalOffset + 68, 3); // console subsystem
-        WriteU32(image, optionalOffset + 92, 16); // data-directory count
-        WriteU32(image, optionalOffset + 104, importDirectoryRva);
-        WriteU32(image, optionalOffset + 108, importDirectorySize);
+        int directoryBase = optionalOffset + (x64 ? 112 : 96);
+        WriteU32(image, directoryBase - 4, 16);
+        WriteU32(image, directoryBase + 8, importDirectoryRva);
+        WriteU32(image, directoryBase + 12, importDirectorySize);
 
         image[sectionOffset] = (byte)'.';
         image[sectionOffset + 1] = (byte)'t';

@@ -22,8 +22,9 @@ public sealed class RipEngine
         _imports = imports;
     }
 
-    public RipResult Trace(RipRequest request, CancellationToken token = default)
+    public RipResult Trace(RipRequest input, CancellationToken token = default)
     {
+        var request = new RipRequestSnapshot(input);
         var endpointVas = new Dictionary<ulong, Endpoint>();
         foreach (var endpoint in request.Endpoints)
             endpointVas[endpoint.Va] = endpoint; // public callers may provide duplicates; last definition wins
@@ -36,7 +37,7 @@ public sealed class RipEngine
         var importHits = new HashSet<ulong>();        // IAT slot VAs referenced
         var endpointHits = new HashSet<ulong>();      // endpoint VAs referenced
         var unfollowedTargets = new HashSet<ulong>(); // internal call targets left unripped -> extern
-        var rawDataRefs = new List<(ulong From, ulong Target, bool ViaMem)>();
+        var rawDataRefs = new List<(ulong From, ulong Target, bool ViaMem, int Width)>();
 
         // One decoder for the whole trace, fed from a repositionable reader over the image,
         // instead of allocating a Decoder + 16-byte window array per instruction. The worklist
@@ -79,7 +80,7 @@ public sealed class RipEngine
                 continue;
             }
 
-            reader.SetWindow(_pe.VaToOffset(va));
+            reader.SetWindow(va);
             decoder.IP = va;
             decoder.Decode(out var instr);
             if (instr.IsInvalid || instr.Length == 0)
@@ -102,10 +103,24 @@ public sealed class RipEngine
             }
 
             FollowFlow(instr, request, endpointVas, endpointHits, branchTargets,
-                       calledSubs, unfollowedTargets, importHits, Enqueue);
+                       calledSubs, unfollowedTargets, importHits, warnings, Enqueue);
         }
 
         var instructions = code.Values.ToList();
+        // Name every direct target independently of the traversal policy. Also retain
+        // sequential exits: emission must reconnect these edges after laying out blocks.
+        for (int i = 0; i < instructions.Count; i++)
+        {
+            var ins = instructions[i].Instruction;
+            RecordStopAfterTarget(ins, endpointVas, endpointHits, branchTargets, calledSubs);
+            if (!InstructionFlow.HasFallThrough(ins)) continue;
+            ulong next = ins.NextIP;
+            if (i + 1 < instructions.Count && instructions[i + 1].Va == next) continue;
+            if (endpointVas.ContainsKey(next)) endpointHits.Add(next);
+            else branchTargets.Add(next);
+            if (!code.ContainsKey(next))
+                warnings.Add($"Fall-through from 0x{ins.IP:X} to 0x{next:X} leaves the rip; an external jump will be emitted.");
+        }
         var symbols = BuildSymbols(request, instructions, branchTargets, calledSubs,
                                    unfollowedTargets, importHits, endpointHits, endpointVas);
         var dataRefs = BuildDataReferences(rawDataRefs, code, symbols);
@@ -124,10 +139,10 @@ public sealed class RipEngine
 
     /// <summary>Queue successors of <paramref name="instr"/> and note any boundary it crosses.</summary>
     private void FollowFlow(
-        in Instruction instr, RipRequest req,
+        in Instruction instr, RipRequestSnapshot req,
         IReadOnlyDictionary<ulong, Endpoint> endpoints, HashSet<ulong> endpointHits,
         HashSet<ulong> branchTargets, HashSet<ulong> calledSubs, HashSet<ulong> unfollowedTargets,
-        HashSet<ulong> importHits, Action<ulong> enqueue)
+        HashSet<ulong> importHits, List<string> warnings, Action<ulong> enqueue)
     {
         ulong fallThrough = instr.IP + (ulong)instr.Length;
 
@@ -177,13 +192,29 @@ public sealed class RipEngine
             }
 
             case FlowControl.IndirectBranch:
-                // jmp [reg]/[table]/[import]: can't follow statically. Note imports.
+                if (!IsImportTransfer(instr))
+                    warnings.Add($"Unresolved indirect jump at 0x{instr.IP:X}; destination code/data may be missing.");
+                break;
+
+            case FlowControl.XbeginXabortXend:
+                if (instr.Mnemonic == Mnemonic.Xbegin && nearTarget)
+                {
+                    ulong target = instr.NearBranchTarget;
+                    if (endpoints.ContainsKey(target)) endpointHits.Add(target);
+                    else { branchTargets.Add(target); enqueue(target); }
+                    enqueue(fallThrough);
+                }
+                else if (instr.Mnemonic == Mnemonic.Xend) enqueue(fallThrough);
+                else warnings.Add($"Transaction abort at 0x{instr.IP:X} returns to its active XBEGIN; verify that transaction context is included.");
                 break;
 
             case FlowControl.Return:
             case FlowControl.Interrupt:
             case FlowControl.Exception:
                 break; // path ends here
+            default:
+                warnings.Add($"Unhandled control flow {instr.FlowControl} at 0x{instr.IP:X}; trace is incomplete.");
+                break;
         }
     }
 
@@ -201,19 +232,28 @@ public sealed class RipEngine
         switch (instr.FlowControl)
         {
             case FlowControl.Call:
-                if (_pe.IsExecutableVa(target) && _pe.IsMappedVa(target)) calledSubs.Add(target);
+                calledSubs.Add(target);
                 break;
             case FlowControl.ConditionalBranch:
             case FlowControl.UnconditionalBranch:
+            case FlowControl.XbeginXabortXend:
                 branchTargets.Add(target);
                 break;
         }
     }
 
+    private bool IsImportTransfer(in Instruction ins)
+    {
+        if (ins.Op0Kind != OpKind.Memory) return false;
+        if (ins.IsIPRelativeMemoryOperand) return _imports.ByIatVa.ContainsKey(ins.IPRelativeMemoryAddress);
+        return ins.MemoryBase == Register.None && ins.MemoryIndex == Register.None &&
+            _imports.ByIatVa.ContainsKey(ins.MemoryDisplacement64);
+    }
+
     /// <summary>Find addresses an instruction references as data (memory operands / pushed offsets).</summary>
     private void CollectDataRefs(
         in Instruction instr,
-        List<(ulong From, ulong Target, bool ViaMem)> sink,
+        List<(ulong From, ulong Target, bool ViaMem, int Width)> sink,
         HashSet<ulong> importHits)
     {
         for (int i = 0; i < instr.OpCount; i++)
@@ -230,7 +270,7 @@ public sealed class RipEngine
                     continue; // base/index present -> dynamic address, can't resolve
 
                 if (_imports.ByIatVa.ContainsKey(addr)) { importHits.Add(addr); continue; }
-                if (_pe.IsImageVa(addr)) sink.Add((instr.IP, addr, true));
+                if (_pe.IsImageVa(addr)) sink.Add((instr.IP, addr, true, instr.Mnemonic == Mnemonic.Lea ? 0 : instr.MemorySize.GetSize()));
             }
             else if (IsImmediate(kind))
             {
@@ -238,7 +278,7 @@ public sealed class RipEngine
                 // Only treat an immediate as an offset if it lands in real, non-code data.
                 if (_imports.ByIatVa.ContainsKey(val)) { importHits.Add(val); continue; }
                 if (_pe.IsImageVa(val) && !_pe.IsExecutableVa(val))
-                    sink.Add((instr.IP, val, false));
+                    sink.Add((instr.IP, val, false, 0));
             }
         }
     }
@@ -249,7 +289,7 @@ public sealed class RipEngine
         OpKind.Immediate8to32 or OpKind.Immediate8to64 or OpKind.Immediate32to64;
 
     /// <summary>Whether the call instruction at <paramref name="siteVa"/> should be recursed into.</summary>
-    private static bool ShouldFollow(RipRequest req, ulong siteVa) => req.CallMode switch
+    private static bool ShouldFollow(RipRequestSnapshot req, ulong siteVa) => req.CallMode switch
     {
         CallFollowMode.Recursive => true,
         CallFollowMode.NonRecursive => false,
@@ -267,7 +307,7 @@ public sealed class RipEngine
 
     /// <summary>List every direct call in the rip with whether this trace followed it.</summary>
     private List<CallSiteInfo> BuildCallSites(
-        RipRequest req, List<RippedInstruction> instructions,
+        RipRequestSnapshot req, List<RippedInstruction> instructions,
         IReadOnlyDictionary<ulong, Endpoint> endpoints)
     {
         var sites = new List<CallSiteInfo>();
@@ -285,7 +325,7 @@ public sealed class RipEngine
     }
 
     private Dictionary<ulong, RipSymbol> BuildSymbols(
-        RipRequest req, List<RippedInstruction> instructions,
+        RipRequestSnapshot req, List<RippedInstruction> instructions,
         HashSet<ulong> branchTargets, HashSet<ulong> calledSubs, HashSet<ulong> unfollowedTargets,
         HashSet<ulong> importHits, HashSet<ulong> endpointHits,
         IReadOnlyDictionary<ulong, Endpoint> endpoints)
@@ -393,13 +433,13 @@ public sealed class RipEngine
     }
 
     /// <summary>The user's repoint name for <paramref name="va"/>, else <paramref name="fallback"/>.</summary>
-    private static string Renamed(RipRequest req, ulong va, string fallback) =>
+    private static string Renamed(RipRequestSnapshot req, ulong va, string fallback) =>
         req.SymbolRenames.TryGetValue(va, out var name) && !string.IsNullOrWhiteSpace(name)
             ? name.Trim()
             : fallback;
 
     private List<DataReference> BuildDataReferences(
-        List<(ulong From, ulong Target, bool ViaMem)> raw,
+        List<(ulong From, ulong Target, bool ViaMem, int Width)> raw,
         SortedDictionary<ulong, RippedInstruction> code,
         Dictionary<ulong, RipSymbol> symbols)
     {
@@ -407,7 +447,7 @@ public sealed class RipEngine
         // Membership set per datum: a hot datum (format string, jump-table base) can be
         // referenced thousands of times, and a List.Contains scan per hit is quadratic.
         var seenFrom = new Dictionary<ulong, HashSet<ulong>>();
-        foreach (var (from, target, viaMem) in raw)
+        foreach (var (from, target, viaMem, width) in raw)
         {
             // Anything that turned out to be code or an already-named symbol isn't data.
             if (code.ContainsKey(target) || symbols.ContainsKey(target)) continue;
@@ -419,8 +459,14 @@ public sealed class RipEngine
                 byVa[target] = dr;
                 seenFrom[target] = [];
             }
+            dr.MinimumByteCount = Math.Max(dr.MinimumByteCount, width);
             // ReferencedFrom keeps first-seen order; the set only answers "already listed?".
             if (seenFrom[target].Add(from)) dr.ReferencedFrom.Add(from);
+        }
+        foreach (var d in byVa.Values)
+        {
+            if (d.MinimumByteCount > 8) { d.Kind = DataRefKind.Bytes; d.ByteCount = Math.Max(16, d.MinimumByteCount); }
+            else if (d.MinimumByteCount > 4 && d.Kind == DataRefKind.Dword) d.Kind = DataRefKind.Qword;
         }
         return byVa.Values.OrderBy(d => d.Va).ToList();
     }
@@ -465,22 +511,20 @@ public sealed class RipEngine
     /// <summary>
     /// A reusable Iced <see cref="CodeReader"/> over the image, repositioned per instruction via
     /// <see cref="SetWindow"/>. Each window is capped at the longest possible x86/x64 instruction
-    /// (15 bytes; 16 to match the old fixed read) and clamped to end-of-file, so the decoder sees
-    /// exactly the bytes the old per-VA <c>ReadBytesAtVa(va, 16)</c> window did and never reads
-    /// past the image. A single instance is created once per trace (single-threaded use).
+    /// (15 bytes; 16 to match the fixed read) and clamped to the current section's file-backed
+    /// extent, so decoding and later byte reads use the same address window. A single instance is created once per trace (single-threaded use).
     /// </summary>
     private sealed class PeWindowReader(PeFile pe) : CodeReader
     {
         private const int WindowSize = 16;
-        private readonly int _imageLength = pe.Length;
         private int _pos;
         private int _end;
 
-        /// <summary>Point the reader at the instruction starting at file <paramref name="offset"/>.</summary>
-        public void SetWindow(int offset)
+        /// <summary>Point the reader at the instruction starting at <paramref name="va"/>.</summary>
+        public void SetWindow(ulong va)
         {
-            _pos = offset;
-            _end = (int)Math.Min((long)offset + WindowSize, _imageLength);
+            _pos = pe.VaToOffset(va);
+            _end = _pos + Math.Min(WindowSize, pe.FileBackedBytesAvailable(va));
         }
 
         public override int ReadByte() => _pos < _end ? pe.ReadByteAt(_pos++) : -1;

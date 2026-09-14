@@ -8,5 +8,6 @@
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/RipperStudio.Core.Tests/RipperStudio.Core.Tests.csproj" />
+    <Project Path="tests/RipperStudio.Wpf.Tests/RipperStudio.Wpf.Tests.csproj" />
   </Folder>
 </Solution>

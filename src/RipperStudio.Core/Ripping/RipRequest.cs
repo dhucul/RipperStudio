@@ -1,3 +1,5 @@
+using System.Collections.Frozen;
+
 namespace RipperStudio.Core.Ripping;
 
 /// <summary>A boundary address the trace must not step into (Ripper Studio "Endpoint").</summary>
@@ -68,3 +70,30 @@ public sealed class RipRequest
 /// <param name="IsEndpoint">Target is a user-declared endpoint.</param>
 /// <param name="Followed">Whether this trace actually ripped the target.</param>
 public sealed record CallSiteInfo(ulong SiteVa, ulong TargetVa, bool IsInternal, bool IsEndpoint, bool Followed);
+
+/// <summary>Immutable inputs owned by a completed result, independent of the caller's builder.</summary>
+public sealed class RipRequestSnapshot
+{
+    public RipRequestSnapshot(RipRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        StartVa = request.StartVa;
+        Identifier = request.Identifier;
+        CallMode = request.CallMode;
+        MaxInstructions = request.MaxInstructions;
+        Endpoints = Array.AsReadOnly(request.Endpoints.ToArray());
+        StopAfter = request.StopAfter.ToFrozenSet();
+        FollowedCallSites = request.FollowedCallSites.ToFrozenSet();
+        SymbolRenames = request.SymbolRenames.ToFrozenDictionary();
+    }
+
+    public ulong StartVa { get; }
+    public string Identifier { get; }
+    public CallFollowMode CallMode { get; }
+    public int MaxInstructions { get; }
+    public IReadOnlyList<Endpoint> Endpoints { get; }
+    public IReadOnlySet<ulong> StopAfter { get; }
+    public IReadOnlySet<ulong> FollowedCallSites { get; }
+    public IReadOnlyDictionary<ulong, string> SymbolRenames { get; }
+    public static implicit operator RipRequestSnapshot(RipRequest request) => new(request);
+}

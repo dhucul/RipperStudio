@@ -58,9 +58,10 @@ top-to-bottom following its flow and ends at its `ret`, then each called sub is 
 after as its own block. The rip reads like a function instead of burying the entry among
 lower-addressed helpers (or trailing off on the highest-addressed jump thunk). The reorder
 unit is a *fall-through chain* — a maximal run of instructions joined by fall-through,
-emitted whole — so no fall-through is ever broken and the rip still assembles. (The raw
-**byte export** stays in pure address order, since it's a contiguous blob keyed by an
-entry offset.)
+emitted whole where possible. The exporter inserts explicit jumps whenever gaps or
+overlapping instruction streams require reconnecting a sequential successor. The raw
+**byte export** stays in address order and packs instruction bytes with an entry offset;
+it does not relocate the packed code.
 
 ### Call following (recursive / non-recursive / selected)
 How direct internal calls are handled is controlled by `RipRequest.CallMode`:
@@ -211,3 +212,31 @@ to `dist\publish`, then compiles `installer\RipperStudio.iss` with Inno Setup in
 The app requests `requireAdministrator` (see `src\RipperStudio.Wpf\app.manifest`), so
 the installer installs per-machine into Program Files and the app prompts for UAC on
 launch. `dist\` is git-ignored.
+
+
+## Correctness and operation guarantees
+
+Loading copies the source under a read lease into a private, automatically deleted file-backed
+snapshot. Later patches or rebuilds of the source cannot change a completed trace. PE machine
+and optional-header pairs must describe x86/PE32 or x64/PE32+; other architectures are rejected.
+Trace results own immutable request snapshots, including endpoints, call selection and renames.
+
+Assembly export preserves each instruction's sequential successor with an explicit jump when
+layout changes, overlapping instructions, a cap, cancellation or an excluded endpoint interrupt
+fall-through. Exits outside the rip receive external symbols and warnings; the user must provide
+those destinations. XBEGIN follows both its success and abort paths. Unresolved indirect jumps
+and contextual transaction aborts produce diagnostics, also during live retraces.
+
+IAT slots have separate pointer storage initialized with the imported procedure's address, so
+both loading a function pointer and calling through that slot preserve indirection. Overlapping
+data references share one emitted byte interval with labels at their original offsets. Known
+memory operand widths determine minimum storage requirements; undersized classifications fail
+export with an actionable message. These checks cannot infer arbitrary arrays, pointer graphs
+or runtime jump-table destinations. Assembly success and instruction re-encoding do not prove
+that a rip has every dependency needed to execute independently.
+
+Project restore uses the same cancellable background trace as Start trace. Loading a different
+file clears call rows, follow selections, pending navigation/retrace state and entryless start
+addresses. Save actions are mutually exclusive and commit via a temporary file and rename.
+Closing stops new work, cancels tracing/verification/assembly and waits for existing operations
+and saves to finish before disposing the session and closing the window.

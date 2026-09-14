@@ -26,7 +26,7 @@ public sealed record RoundTripResult(int Total, int Identical, IReadOnlyList<Rou
 /// </summary>
 public static class RoundTripVerifier
 {
-    public static RoundTripResult Verify(RipResult rip, int bitness)
+    public static RoundTripResult Verify(RipResult rip, int bitness, CancellationToken token = default)
     {
         var writer = new ByteListWriter();
         var encoder = Encoder.Create(bitness, writer);
@@ -35,6 +35,7 @@ public static class RoundTripVerifier
 
         foreach (var insn in rip.Instructions)
         {
+            token.ThrowIfCancellationRequested();
             writer.Reset();
             byte[] original = insn.Bytes;
             if (!encoder.TryEncode(insn.Instruction, insn.Va, out _, out string? error))

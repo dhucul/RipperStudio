@@ -77,7 +77,7 @@ public static class RipProjectStore
     public static void Save(string path, RipProject project)
     {
         Validate(project);
-        File.WriteAllText(path, JsonSerializer.Serialize(project, Options));
+        AtomicFile.WriteAllText(path, JsonSerializer.Serialize(project, Options));
     }
 
     public static RipProject Load(string path)

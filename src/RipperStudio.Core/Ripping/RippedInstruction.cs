@@ -22,9 +22,6 @@ public sealed class RippedInstruction
     /// large no-cap rip doesn't keep one small array allocated per instruction.</summary>
     public byte[] Bytes => _pe.ReadBytesAtVa(Va, Length);
 
-    /// <summary>Formatted mnemonic+operands, filled in by the exporter after symbols are known.</summary>
-    public string Text { get; set; } = "";
-
     public string HexBytes => Convert.ToHexString(Bytes);
 }
 
