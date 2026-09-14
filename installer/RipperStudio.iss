@@ -4,10 +4,10 @@
 
 #define MyAppName "RipperStudio Modern"
 #ifndef MyAppVersion
-#define MyAppVersion "1.6.2"
+#define MyAppVersion "1.6.3"
 #endif
 #ifndef MyAppFileVersion
-#define MyAppFileVersion "1.6.2.0"
+#define MyAppFileVersion "1.6.3.0"
 #endif
 #define MyAppPublisher "RipperStudio Modern"
 #define MyAppExeName "RipperStudio.exe"
