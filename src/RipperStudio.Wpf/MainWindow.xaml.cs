@@ -282,9 +282,23 @@ public partial class MainWindow : Window
         if (newMode == _addrMode) return; // also guards the initial Checked during InitializeComponent
 
         // Rewrite the input fields so they still point at the same address under the new mode.
-        ConvertBox(StartVaBox, newMode);
-        ConvertBox(EndpointVaBox, newMode);
-        ConvertBox(StopAfterVaBox, newMode);
+        TextBox[] boxes = [StartVaBox, EndpointVaBox, StopAfterVaBox, GotoBox];
+        if (_session is not null)
+        {
+            ulong imageBase = _session.Pe.ImageBase;
+            foreach (var box in boxes)
+            {
+                if (!TryParseHexNumber(box.Text, out ulong value, out bool explicitRva) || explicitRva) continue;
+                bool representable = newMode == AddrMode.Rva
+                    ? value >= imageBase && value - imageBase <= uint.MaxValue
+                    : value <= uint.MaxValue && value <= ulong.MaxValue - imageBase;
+                if (representable) continue;
+                (_addrMode == AddrMode.Va ? VaModeRadio : RvaModeRadio).IsChecked = true;
+                Log($"Address '{box.Text}' cannot be converted to {newMode}.");
+                return;
+            }
+            foreach (var box in boxes) ConvertBox(box, newMode);
+        }
         _addrMode = newMode;
         UpdateStartEcho();
     }
@@ -1093,14 +1107,14 @@ public partial class MainWindow : Window
     private ulong NearestInstrVa(ulong va)
     {
         if (_lineByVa.ContainsKey(va)) return va;
-        ulong best = 0;
-        bool found = false;
-        foreach (ulong k in _instrByVa.Keys)
-            if (k <= va && (!found || k > best)) { best = k; found = true; }
-        if (!found || !_instrByVa.TryGetValue(best, out var instruction)) return va;
-        // Length, not Bytes.Length: Bytes re-reads the instruction off the memory-mapped image
-        // and allocates an array, just to be measured.
-        return va - best < (ulong)instruction.Length ? best : va;
+        // x86 instructions can cover at most 15 bytes. Prefer the latest containing start.
+        for (ulong back = 1; back < 15 && back <= va; back++)
+        {
+            ulong start = va - back;
+            if (_instrByVa.TryGetValue(start, out var instruction) && back < (ulong)instruction.Length)
+                return start;
+        }
+        return va;
     }
 
     private void OnDisasmContextMenuOpening(object sender, ContextMenuEventArgs e)

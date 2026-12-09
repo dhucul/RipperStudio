@@ -121,8 +121,8 @@ static int RunSingle(string[] args)
     foreach (var w in rip.Warnings) Console.WriteLine($"  · {w}");
 
     string asm = session.ExportAsm(rip);
-    string outPath = Path.Combine(Path.GetTempPath(), "rip_full.asm");
-    File.WriteAllText(outPath, asm);
+    string outPath = Path.Combine(Path.GetTempPath(), $"rip_full_{Guid.NewGuid():N}.asm");
+    AtomicFile.WriteAllText(outPath, asm);
     Console.WriteLine();
     Console.WriteLine($"Full .asm ({asm.Length} bytes) written to {outPath}");
     return 0;

@@ -34,7 +34,7 @@ public sealed class ExportAndProjectTests
     public void IncompleteFixedWidthDataAndUnterminatedStringsFail()
     {
         var bytes = Enumerable.Repeat((byte)'A', 0x20).ToArray();
-        using var image = SyntheticPe.Create(bytes);
+        using var image = SyntheticPe.Create(bytes, virtualSize: (uint)bytes.Length);
         var dword = new DataReference(
             image.Pe, SyntheticPe.ImageBase + 0x101F, DataRefKind.Dword, false);
         var text = new DataReference(

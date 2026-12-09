@@ -52,7 +52,8 @@ public static class ByteExporter
 
         var sb = new StringBuilder();
         sb.AppendLine("/* Ripped by RipperStudioModern */");
-        sb.AppendLine($"/* Source : {sourcePath} */");
+        string sourceComment = sourcePath.Replace("*/", "* /").ReplaceLineEndings(" ");
+        sb.AppendLine($"/* Source : {sourceComment} */");
         sb.AppendLine($"/* Entry  : 0x{rip.StartVa:X} ({name}) at offset +0x{entry:X} in the array */");
         sb.AppendLine($"/* Bytes  : {bytes.Length} decoded instruction bytes from 0x{lo:X}, in VA order.   */");
         sb.AppendLine("/* NOTE   : gaps between non-adjacent regions are packed out; imports and        */");

@@ -95,13 +95,8 @@ public sealed class DataReference
     private List<ushort> ReadWideChars(int maxChars, out bool terminated)
     {
         if (maxChars < 0) throw new ArgumentOutOfRangeException(nameof(maxChars));
-        if (IsVirtualZeroFill())
-        {
-            terminated = true;
-            return [];
-        }
         int unitsToRead = checked(maxChars + 1);
-        var bytes = _pe.ReadBytesAtVa(Va, checked(unitsToRead * 2));
+        var bytes = _pe.ReadImageBytes(Va, checked(unitsToRead * 2));
         var chars = new List<ushort>();
         terminated = false;
         for (int i = 0; i + 1 < bytes.Length; i += 2)
@@ -155,6 +150,19 @@ public sealed class DataReference
         };
     }
 
+    // Only the automatic classifier uses this. Explicit user selections still undergo
+    // full validation in ExportBytes, including the required memory-operand width.
+    internal bool HasCompleteTextStorage()
+    {
+        if (Kind == DataRefKind.String)
+        {
+            var bytes = ReadAsciiBytes(4096, out bool terminated);
+            return terminated && bytes.Length + 1 >= MinimumByteCount;
+        }
+        var units = ReadWideChars(1024, out bool wideTerminated);
+        return wideTerminated && (units.Count + 1) * 2 >= MinimumByteCount;
+    }
+
     /// <summary>The exact storage selected by the classification, including string terminators.</summary>
     internal byte[] ExportBytes(DataRefKind kind)
     {
@@ -183,7 +191,7 @@ public sealed class DataReference
                 int count = ByteCount;
                 if (count <= 0 || !_pe.IsImageRangeVa(Va, count))
                     throw new InvalidDataException($"Invalid byte extent at 0x{Va:X}: {count}.");
-                bytes = IsVirtualZeroFill() ? new byte[count] : _pe.ReadBytesAtVa(Va, count);
+                bytes = _pe.ReadImageBytes(Va, count);
                 if (bytes.Length != count) throw new InvalidDataException($"Only {bytes.Length} of {count} requested bytes exist at 0x{Va:X}.");
                 break;
             default: throw new InvalidDataException($"Unknown classification {kind} at 0x{Va:X}.");
@@ -224,35 +232,23 @@ public sealed class DataReference
     private string BytesList(int count)
     {
         if (count <= 0) throw new InvalidDataException("Byte count must be positive.");
-        if (IsVirtualZeroFill())
-        {
-            if (!_pe.IsImageRangeVa(Va, count))
-                throw new InvalidDataException(
-                    $"{count} zero-filled byte(s) do not fit in the virtual image at 0x{Va:X}.");
-            return string.Join(",", Enumerable.Repeat("000h", count));
-        }
-        var b = _pe.ReadBytesAtVa(Va, count);
+        var b = _pe.ReadImageBytes(Va, count);
         if (b.Length != count)
             throw new InvalidDataException(
                 $"Only {b.Length} of {count} requested byte(s) exist at 0x{Va:X}.");
         return string.Join(",", b.Select(x => $"0{x:X2}h"));
     }
 
-    private uint ReadDword() =>
-        _pe.TryReadU32AtVa(Va, out uint value)
-            ? value
-            : IsVirtualZeroFill() && _pe.IsImageRangeVa(Va, sizeof(uint))
-                ? 0U
-            : throw new InvalidDataException($"A complete dword does not exist at 0x{Va:X}.");
+    private byte[] ReadComplete(int width)
+    {
+        byte[] bytes = _pe.ReadImageBytes(Va, width);
+        if (bytes.Length != width)
+            throw new InvalidDataException($"A complete {width}-byte value does not exist at 0x{Va:X}.");
+        return bytes;
+    }
 
-    private ulong ReadQword() =>
-        _pe.TryReadU64AtVa(Va, out ulong value)
-            ? value
-            : IsVirtualZeroFill() && _pe.IsImageRangeVa(Va, sizeof(ulong))
-                ? 0UL
-            : throw new InvalidDataException($"A complete qword does not exist at 0x{Va:X}.");
-
-    private bool IsVirtualZeroFill() => !_pe.IsMappedVa(Va) && _pe.IsImageVa(Va);
+    private uint ReadDword() => System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(ReadComplete(4));
+    private ulong ReadQword() => System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(ReadComplete(8));
 
     private static string SanitizeString(string s)
     {
@@ -283,13 +279,8 @@ public sealed class DataReference
     private byte[] ReadAsciiBytes(int maxBytes, out bool terminated)
     {
         if (maxBytes < 0) throw new ArgumentOutOfRangeException(nameof(maxBytes));
-        if (IsVirtualZeroFill())
-        {
-            terminated = true;
-            return [];
-        }
         int bytesToRead = maxBytes == int.MaxValue ? maxBytes : maxBytes + 1;
-        byte[] bytes = _pe.ReadBytesAtVa(Va, bytesToRead);
+        byte[] bytes = _pe.ReadImageBytes(Va, bytesToRead);
         int terminator = Array.IndexOf(bytes, (byte)0);
         terminated = terminator >= 0 && terminator <= maxBytes;
         int length = terminator >= 0 ? Math.Min(terminator, maxBytes) : Math.Min(bytes.Length, maxBytes);

@@ -23,8 +23,7 @@ DisableProgramGroupPage=yes
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
 SetupIconFile=..\src\RipperStudio.Wpf\app.ico
-; The app requests elevation (requireAdministrator), so install per-machine
-; into Program Files.
+; The per-machine installer writes to Program Files.
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -47,11 +46,6 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-
-[InstallDelete]
-; Wipe the install folder before copying so an older install is fully replaced
-; (no stale/orphaned files left behind). App settings live in %APPDATA%, not here.
-Type: filesandordirs; Name: "{app}\*"
 
 [Files]
 ; The entire self-contained app (exe + .NET runtime).

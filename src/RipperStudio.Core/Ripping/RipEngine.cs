@@ -465,8 +465,18 @@ public sealed class RipEngine
         }
         foreach (var d in byVa.Values)
         {
-            if (d.MinimumByteCount > 8) { d.Kind = DataRefKind.Bytes; d.ByteCount = Math.Max(16, d.MinimumByteCount); }
-            else if (d.MinimumByteCount > 4 && d.Kind == DataRefKind.Dword) d.Kind = DataRefKind.Qword;
+            bool text = d.Kind is DataRefKind.String or DataRefKind.WideString;
+            if (text && d.HasCompleteTextStorage()) continue;
+            if (d.MinimumByteCount <= 4 && _pe.IsImageRangeVa(d.Va, 4))
+                d.Kind = DataRefKind.Dword;
+            else if (d.MinimumByteCount <= 8 && _pe.IsImageRangeVa(d.Va, 8))
+                d.Kind = DataRefKind.Qword;
+            else
+            {
+                d.Kind = DataRefKind.Bytes;
+                d.ByteCount = _pe.IsImageRangeVa(d.Va, 16) ? Math.Max(16, d.MinimumByteCount)
+                    : Math.Max(1, d.MinimumByteCount);
+            }
         }
         return byVa.Values.OrderBy(d => d.Va).ToList();
     }

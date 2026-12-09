@@ -34,7 +34,8 @@ public sealed class AsmExporter
         foreach (var d in rip.DataReferences) kinds[d.Va] = d.Kind;
 
         var dataLabels = RipFormatter.BuildDataLabels(rip, kinds);
-        var names = RipFormatter.BuildNameMap(rip, kinds);
+        var slots = RipFormatter.AllocateImportSlots(rip, dataLabels);
+        var names = RipFormatter.CombineNames(rip, dataLabels, slots);
         var formatter = RipFormatter.Create(names, signedImmediates: true);
         var sb = new StringBuilder();
 
@@ -42,8 +43,8 @@ public sealed class AsmExporter
         WriteLinkerDirectives(sb, rip);
         WriteIncludeLibs(sb, rip);
         WriteExterns(sb, rip);
-        WriteData(sb, rip, dataLabels, kinds);
-        WriteCode(sb, rip, formatter);
+        WriteData(sb, rip, dataLabels, kinds, slots);
+        WriteCode(sb, rip, formatter, kinds);
 
         sb.AppendLine();
         // 32-bit ml also records the entry in the COFF obj via `end <label>` (idiomatic, and
@@ -79,20 +80,23 @@ public sealed class AsmExporter
         sb.AppendLine();
     }
 
+    private static string CommentText(string text) =>
+        new(text.Select(c => c is >= ' ' and <= '~' ? c : ' ').ToArray());
+
     private void WriteHeader(StringBuilder sb, RipResult rip, string sourcePath)
     {
         string kind = $"{_pe.ArchName} {(_pe.IsDll ? "DLL" : "EXE")} ({(_pe.Is64Bit ? "PE32+" : "PE32")})";
         sb.AppendLine(";==============================================================================");
         sb.AppendLine("; Ripped by RipperStudioModern");
-        sb.AppendLine($"; Source     : {sourcePath}");
-        sb.AppendLine($"; Entry      : 0x{rip.StartVa:X}  ({rip.Request.Identifier})");
+        sb.AppendLine($"; Source     : {CommentText(sourcePath)}");
+        sb.AppendLine($"; Entry      : 0x{rip.StartVa:X}  ({CommentText(rip.Request.Identifier)})");
         sb.AppendLine($"; Image      : {kind}, ImageBase 0x{_pe.ImageBase:X}");
         sb.AppendLine($"; Ripped     : {rip.InstructionCount} instructions, {rip.DataReferences.Count} data refs");
         sb.AppendLine("; Note       : endpoints/imports below are stubs -- repoint them at your own");
         sb.AppendLine(";              code (e.g. the original sprintf -> wsprintfA) before assembling.");
         sb.AppendLine("; Assembly success checks syntax, not runtime equivalence. Review unresolved");
         sb.AppendLine("; indirect transfers, pointer data and relocation dependencies before use.");
-        foreach (string warning in rip.Warnings) sb.AppendLine("; Trace warning: " + warning);
+        foreach (string warning in rip.Warnings) sb.AppendLine("; Trace warning: " + CommentText(warning));
         sb.AppendLine(";==============================================================================");
         sb.AppendLine();
 
@@ -167,6 +171,9 @@ public sealed class AsmExporter
         if (string.IsNullOrWhiteSpace(dll) || dll == "?") return null;
         string baseName = dll.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? dll[..^4] : dll;
         if (baseName.Length == 0) return null;
+        if (!char.IsAsciiLetterOrDigit(baseName[0]) ||
+            baseName.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('.' or '-' or '_')))
+            throw new InvalidDataException("Import module requires an explicit library mapping.");
         return baseName.ToLowerInvariant() + ".lib";
     }
 
@@ -207,9 +214,8 @@ public sealed class AsmExporter
     private void WriteData(
         StringBuilder sb, RipResult rip,
         IReadOnlyDictionary<ulong, string> labels,
-        IReadOnlyDictionary<ulong, DataRefKind> kinds)
+        IReadOnlyDictionary<ulong, DataRefKind> kinds, IReadOnlyDictionary<ulong, string> slots)
     {
-        var slots = RipFormatter.BuildImportSlotLabels(rip, kinds);
         if (rip.DataReferences.Count == 0 && slots.Count == 0) return;
         sb.AppendLine(".data");
         foreach (var (va, label) in slots)
@@ -218,7 +224,8 @@ public sealed class AsmExporter
         sb.AppendLine();
     }
 
-    private void WriteCode(StringBuilder sb, RipResult rip, MasmFormatter formatter)
+    private void WriteCode(StringBuilder sb, RipResult rip, MasmFormatter formatter,
+        IReadOnlyDictionary<ulong, DataRefKind> kinds)
     {
         sb.AppendLine(".code");
         // 32-bit flat model assumes fs/gs to ERROR, so fs:/gs: overrides (TEB/PEB access)
@@ -236,7 +243,7 @@ public sealed class AsmExporter
         sb.AppendLine($"public {entryName}");
         sb.AppendLine();
 
-        var stringComments = RipFormatter.BuildStringComments(rip);
+        var stringComments = RipFormatter.BuildStringComments(rip, kinds);
         var output = new StringOutput();
         var ordered = rip.InstructionsInFlowOrder();
         for (int i = 0; i < ordered.Count; i++)

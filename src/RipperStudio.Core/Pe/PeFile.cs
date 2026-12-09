@@ -123,7 +123,9 @@ public sealed class PeFile : IDisposable
     /// through <see cref="FindSectionByRva"/>, which a trace performs several times per
     /// instruction. Rebuilding the list per call allocated millions of objects per rip.
     /// </summary>
-    public IReadOnlyList<PeSection> Sections => _sections ??= BuildSections();
+    private IReadOnlyList<PeSection>? _sectionView;
+    public IReadOnlyList<PeSection> Sections =>
+        _sectionView ??= Array.AsReadOnly(_sections ??= BuildSections());
 
     private PeSection[] BuildSections()
     {
@@ -188,15 +190,35 @@ public sealed class PeFile : IDisposable
     /// <summary>True if a byte range fits wholly within one virtual image region.</summary>
     public bool IsImageRangeVa(ulong va, int count)
     {
-        if (count < 0 || !TryVaToRva(va, out uint rva)) return false;
-        if (count == 0) return IsImageVa(va);
-        if (rva < SizeOfHeaders)
-            return (ulong)rva + (uint)count <= SizeOfHeaders;
-        PeSection? section = FindSectionByRva(rva);
-        if (section is null) return false;
-        ulong delta = rva - section.VirtualAddress;
-        ulong span = Math.Max(section.VirtualSize, section.SizeOfRawData);
-        return delta + (uint)count <= span;
+        return count >= 0 && IsImageVa(va) && (ulong)count <= RegionBytesAvailable(va);
+    }
+
+    private ulong RegionBytesAvailable(ulong va)
+    {
+        if (!TryVaToRva(va, out uint rva)) return 0;
+        ulong remaining;
+        if (rva < SizeOfHeaders) remaining = SizeOfHeaders - rva;
+        else
+        {
+            var section = FindSectionByRva(rva);
+            if (section is null) return 0;
+            remaining = Math.Max(section.VirtualSize, section.SizeOfRawData) - (rva - section.VirtualAddress);
+        }
+        remaining = Math.Min(remaining, (ulong)uint.MaxValue - rva + 1);
+        if (va != 0) remaining = Math.Min(remaining, ulong.MaxValue - va + 1);
+        return remaining;
+    }
+
+    /// <summary>Read initialized bytes and the loader's zero fill within one image region.</summary>
+    internal byte[] ReadImageBytes(ulong va, int maximum)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(maximum);
+        int size = (int)Math.Min((ulong)maximum, RegionBytesAvailable(va));
+        if (size == 0) return [];
+        int initialized = Math.Min(size, FileBackedBytesAvailable(va));
+        var bytes = new byte[size];
+        if (initialized != 0) _view.ReadArray(VaToOffset(va), bytes, 0, initialized);
+        return bytes;
     }
 
     /// <summary>True if the VA maps to bytes that actually exist in the file image.</summary>
@@ -290,7 +312,64 @@ public sealed class PeFile : IDisposable
         return Encoding.Latin1.GetString(buf, 0, end < 0 ? count : end);
     }
 
-    public string ReadAsciiZAtVa(ulong va, int max = 1024) => ReadAsciiZ(VaToOffset(va), max);
+    // Import metadata uses RVAs. Consecutive virtual bytes may have disjoint file offsets.
+    internal bool TryGetVaRange(ulong rva, int size, out ulong va)
+    {
+        va = 0;
+        if (rva > uint.MaxValue || size <= 0) return false;
+        ulong last = rva + (uint)(size - 1);
+        ulong imageBase = ImageBase;
+        if (last > uint.MaxValue || last > ulong.MaxValue - imageBase) return false;
+        va = imageBase + rva;
+        return true;
+    }
+
+    internal bool TryReadFileBackedRva(ulong rva, byte[] buffer, int count)
+    {
+        if (!TryGetVaRange(rva, count, out ulong va)) return false;
+        for (int read = 0; read < count;)
+        {
+            ulong current = va + (uint)read;
+            int chunk = Math.Min(count - read, FileBackedBytesAvailable(current));
+            if (chunk == 0) return false;
+            _view.ReadArray(VaToOffset(current), buffer, read, chunk);
+            read += chunk;
+        }
+        return true;
+    }
+
+    internal bool TryGetImportSlotVa(ulong rva, int size, out ulong va)
+    {
+        if (!TryGetVaRange(rva, size, out va)) return false;
+        for (int covered = 0; covered < size;)
+        {
+            int chunk = (int)Math.Min((ulong)(size - covered), RegionBytesAvailable(va + (uint)covered));
+            if (chunk == 0) return false;
+            covered += chunk;
+        }
+        return true;
+    }
+
+    public string ReadAsciiZAtVa(ulong va, int max = 1024)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(max);
+        if (!TryVaToRva(va, out uint start)) return string.Empty;
+        ulong rva = start;
+        StringBuilder? parts = null;
+        while (max > 0 && TryGetVaRange(rva, 1, out ulong current))
+        {
+            int chunk = Math.Min(max, FileBackedBytesAvailable(current));
+            chunk = (int)Math.Min((ulong)chunk, RegionBytesAvailable(current));
+            if (chunk == 0) break;
+            string part = ReadAsciiZ(VaToOffset(current), chunk);
+            if (part.Length < chunk || chunk == max)
+                return parts is null ? part : parts.Append(part).ToString();
+            (parts ??= new StringBuilder()).Append(part);
+            rva += (uint)chunk;
+            max -= chunk;
+        }
+        return parts?.ToString() ?? string.Empty;
+    }
 
     // ---- primitives ----
     // PE and Windows are both little-endian, so the accessor's host-endian reads match.

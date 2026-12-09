@@ -1,3 +1,6 @@
+using System.Buffers.Binary;
+using System.Collections.ObjectModel;
+
 namespace RipperStudio.Core.Pe;
 
 /// <summary>One function pulled in through the import directory.</summary>
@@ -22,10 +25,10 @@ public sealed class ImportTable
 
     private ImportTable(List<ImportedFunction> functions)
     {
-        Functions = functions;
+        Functions = functions.AsReadOnly();
         var map = new Dictionary<ulong, ImportedFunction>();
         foreach (var f in functions) map[f.IatVa] = f;
-        ByIatVa = map;
+        ByIatVa = new ReadOnlyDictionary<ulong, ImportedFunction>(map);
     }
 
     public static ImportTable Empty { get; } = new([]);
@@ -44,20 +47,17 @@ public sealed class ImportTable
     {
         var (dirRva, dirSize) = pe.GetDataDirectory(DataDirectoryIndex.Import);
         if (dirRva == 0 || dirSize < 20) return;
-        int descOff = pe.RvaToOffset(dirRva);
-        if (descOff < 0) return;
-
-        long descriptorEnd = Math.Min((long)pe.Length, (long)descOff + dirSize);
-        for (long bLong = descOff; bLong + 20 <= descriptorEnd; bLong += 20)
+        var record = new byte[20];
+        ulong end = (ulong)dirRva + dirSize;
+        for (ulong rva = dirRva; rva + 20 <= end; rva += 20)
         {
-            int b = (int)bLong;
-
-            uint originalFirstThunk = pe.ReadU32(b + 0);
-            uint nameRva = pe.ReadU32(b + 12);
-            uint firstThunk = pe.ReadU32(b + 16);
+            if (!pe.TryReadFileBackedRva(rva, record, record.Length)) break;
+            uint originalFirstThunk = BinaryPrimitives.ReadUInt32LittleEndian(record);
+            uint nameRva = BinaryPrimitives.ReadUInt32LittleEndian(record.AsSpan(12));
+            uint firstThunk = BinaryPrimitives.ReadUInt32LittleEndian(record.AsSpan(16));
             if (originalFirstThunk == 0 && firstThunk == 0 && nameRva == 0) break;
 
-            string dll = nameRva != 0 ? pe.ReadAsciiZ(pe.RvaToOffset(nameRva)) : "?";
+            string dll = nameRva != 0 ? ReadName(pe, nameRva) : "?";
             // Prefer the INT (OriginalFirstThunk) for names; fall back to the IAT.
             uint nameThunkRva = originalFirstThunk != 0 ? originalFirstThunk : firstThunk;
             ReadThunks(pe, dll, nameThunkRva, firstThunk, sink);
@@ -73,18 +73,15 @@ public sealed class ImportTable
     {
         var (dirRva, dirSize) = pe.GetDataDirectory(DataDirectoryIndex.DelayImport);
         if (dirRva == 0 || dirSize < 32) return;
-        int descOff = pe.RvaToOffset(dirRva);
-        if (descOff < 0) return;
-
-        long descriptorEnd = Math.Min((long)pe.Length, (long)descOff + dirSize);
-        for (long bLong = descOff; bLong + 32 <= descriptorEnd; bLong += 32)
+        var record = new byte[32];
+        ulong end = (ulong)dirRva + dirSize;
+        for (ulong rva = dirRva; rva + 32 <= end; rva += 32)
         {
-            int b = (int)bLong;
-
-            uint attributes = pe.ReadU32(b + 0);
-            uint nameField = pe.ReadU32(b + 4);   // DllNameRVA
-            uint iatField = pe.ReadU32(b + 12);   // ImportAddressTableRVA
-            uint intField = pe.ReadU32(b + 16);   // ImportNameTableRVA
+            if (!pe.TryReadFileBackedRva(rva, record, record.Length)) break;
+            uint attributes = BinaryPrimitives.ReadUInt32LittleEndian(record);
+            uint nameField = BinaryPrimitives.ReadUInt32LittleEndian(record.AsSpan(4));
+            uint iatField = BinaryPrimitives.ReadUInt32LittleEndian(record.AsSpan(12));
+            uint intField = BinaryPrimitives.ReadUInt32LittleEndian(record.AsSpan(16));
             if (nameField == 0 && iatField == 0 && intField == 0) break;
 
             // Modern linkers set attribute bit 0 (dlattrRva): fields are RVAs.
@@ -95,10 +92,13 @@ public sealed class ImportTable
                 !TryFieldRva(pe, intField, rvaBased, out uint intRva))
                 continue;
 
-            string dll = nameRva != 0 ? pe.ReadAsciiZ(pe.RvaToOffset(nameRva)) : "?";
+            string dll = nameRva != 0 ? ReadName(pe, nameRva) : "?";
             ReadThunks(pe, dll, intRva, iatRva, sink);
         }
     }
+
+    private static string ReadName(PeFile pe, ulong rva) =>
+        pe.TryGetVaRange(rva, 1, out ulong va) ? pe.ReadAsciiZAtVa(va) : string.Empty;
 
     private static bool TryFieldRva(PeFile pe, uint field, bool rvaBased, out uint rva)
     {
@@ -118,8 +118,6 @@ public sealed class ImportTable
     private static void ReadThunks(PeFile pe, string dll, uint nameThunkRva, uint iatRva, List<ImportedFunction> sink)
     {
         if (nameThunkRva == 0 || iatRva == 0) return;
-        int intOff = pe.RvaToOffset(nameThunkRva);
-        if (intOff < 0) return;
 
         // A well-formed INT is NUL-terminated. Without a cap, a malformed or truncated table
         // walks every pointer-sized slot to end-of-file, materialising one ImportedFunction
@@ -129,16 +127,16 @@ public sealed class ImportTable
         int ptr = pe.PointerSize;
         ulong ordinalFlag = pe.Is64Bit ? 0x8000_0000_0000_0000UL : 0x8000_0000UL;
 
-        for (long i = 0, thunkOffset = intOff; i < maxThunks && thunkOffset + ptr <= pe.Length;
-             i++, thunkOffset += ptr)
+        var buffer = new byte[ptr];
+        for (int i = 0; i < maxThunks; i++)
         {
-            int thunkOff = (int)thunkOffset;
-            ulong entry = pe.Is64Bit ? pe.ReadU64(thunkOff) : pe.ReadU32(thunkOff);
+            ulong displacement = (ulong)i * (uint)ptr;
+            if (!pe.TryReadFileBackedRva(nameThunkRva + displacement, buffer, ptr)) break;
+            ulong entry = ptr == 8 ? BinaryPrimitives.ReadUInt64LittleEndian(buffer)
+                                   : BinaryPrimitives.ReadUInt32LittleEndian(buffer);
             if (entry == 0) break;
 
-            ulong slotRva = (ulong)iatRva + (ulong)i * (uint)ptr;
-            if (slotRva > uint.MaxValue) break;
-            ulong iatVa = pe.RvaToVa((uint)slotRva);
+            if (!pe.TryGetImportSlotVa(iatRva + displacement, ptr, out ulong iatVa)) break;
             string fn;
             if ((entry & ordinalFlag) != 0)
             {
@@ -147,10 +145,11 @@ public sealed class ImportTable
             else
             {
                 if (entry > uint.MaxValue) break;
-                int byNameOff = pe.RvaToOffset((uint)entry);
-                fn = byNameOff >= 0 ? pe.ReadAsciiZ(byNameOff + 2) : $"sub_{entry:X}";
+                fn = pe.TryReadFileBackedRva(entry, buffer, 2) ? ReadName(pe, entry + 2) : string.Empty;
                 if (string.IsNullOrEmpty(fn)) fn = $"sub_{entry:X}";
             }
+            // This is a total budget shared by standard and delay imports.
+            if (sink.Count >= 262144) throw new PeException("Import entry budget exceeded.");
             sink.Add(new ImportedFunction(dll, fn, iatVa));
         }
     }

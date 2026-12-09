@@ -26,7 +26,7 @@ public sealed class RipResult
     public int InstructionCount => Instructions.Count;
     public ulong ByteSpan => Instructions.Count == 0
         ? 0
-        : checked(Instructions[^1].Va - Instructions[0].Va + (ulong)Instructions[^1].Length);
+        : Instructions.Max(i => checked(i.Va - Instructions[0].Va + (ulong)i.Length));
 
     /// <summary>
     /// <see cref="Instructions"/> reordered for presentation into <b>control-flow order</b>:

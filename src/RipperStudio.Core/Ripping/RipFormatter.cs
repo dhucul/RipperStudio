@@ -56,10 +56,16 @@ public static class RipFormatter
     public static Dictionary<ulong, string> BuildNameMap(
         RipResult rip, IReadOnlyDictionary<ulong, DataRefKind>? kinds = null)
     {
-        var names = new Dictionary<ulong, string>();
-        foreach (var (va, sym) in rip.Symbols) names[va] = sym.Name;
-        foreach (var (va, label) in BuildDataLabels(rip, kinds)) names[va] = label;
-        foreach (var (va, label) in BuildImportSlotLabels(rip, kinds)) names[va] = label;
+        var data = BuildDataLabels(rip, kinds);
+        return CombineNames(rip, data, AllocateImportSlots(rip, data));
+    }
+
+    internal static Dictionary<ulong, string> CombineNames(RipResult rip,
+        IReadOnlyDictionary<ulong, string> data, IReadOnlyDictionary<ulong, string> slots)
+    {
+        var names = rip.Symbols.ToDictionary(kv => kv.Key, kv => kv.Value.Name);
+        foreach (var (va, label) in data) names[va] = label;
+        foreach (var (va, label) in slots) names[va] = label;
         return names;
     }
 
@@ -98,8 +104,14 @@ public static class RipFormatter
     public static Dictionary<ulong, string> BuildImportSlotLabels(
         RipResult rip, IReadOnlyDictionary<ulong, DataRefKind>? kinds = null)
     {
+        return AllocateImportSlots(rip, BuildDataLabels(rip, kinds));
+    }
+
+    internal static Dictionary<ulong, string> AllocateImportSlots(RipResult rip,
+        IReadOnlyDictionary<ulong, string> data)
+    {
         var used = new HashSet<string>(rip.Symbols.Values.Select(s => s.Name), StringComparer.OrdinalIgnoreCase);
-        used.UnionWith(BuildDataLabels(rip, kinds).Values);
+        used.UnionWith(data.Values);
         var slots = new Dictionary<ulong, string>();
         foreach (var import in rip.Symbols.Values.Where(s => s.Kind == SymbolKind.Import).OrderBy(s => s.Va))
         {
@@ -157,12 +169,15 @@ public static class RipFormatter
     /// operand already shows the (sanitised, truncated) data label; this restores the
     /// full, readable string next to the instruction that loads it.
     /// </summary>
-    public static Dictionary<ulong, string> BuildStringComments(RipResult rip)
+    public static Dictionary<ulong, string> BuildStringComments(RipResult rip) => BuildStringComments(rip, null);
+
+    internal static Dictionary<ulong, string> BuildStringComments(RipResult rip,
+        IReadOnlyDictionary<ulong, DataRefKind>? kinds)
     {
         var map = new Dictionary<ulong, string>();
         foreach (var d in rip.DataReferences)
         {
-            string note = d.Kind switch
+            string note = (kinds is null ? d.Kind : kinds[d.Va]) switch
             {
                 DataRefKind.String => StringComment(d.PreviewString(81), ""),
                 DataRefKind.WideString => StringComment(d.PreviewWideString(81), "L"),

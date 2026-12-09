@@ -86,6 +86,82 @@ public sealed class PeAndTraceTests
         Assert.Empty(ImportTable.Parse(image.Pe).Functions);
     }
 
+    [Theory]
+    [InlineData(false, "descriptor")]
+    [InlineData(true, "descriptor")]
+    [InlineData(false, "lookup")]
+    [InlineData(true, "lookup")]
+    [InlineData(false, "dll")]
+    [InlineData(true, "name")]
+    [InlineData(true, "hint")]
+    [InlineData(false, "gap")]
+    public void ImportsFollowAdjacentRvasAcrossDisjointRawSections(bool delay, string boundary)
+    {
+        // The second section normally starts at RVA 0x2000, but its raw data follows
+        // a 512-byte gap. The "gap" case also leaves an unmapped virtual page.
+        const int sectionSize = 0x1000;
+        bool x64 = delay;
+        int pointerSize = x64 ? 8 : 4;
+        int descriptor = boundary is "descriptor" or "gap" ? 0x1FF8 : 0x1100;
+        int lookup = boundary == "lookup" ? 0x2000 - pointerSize : 0x1200;
+        int library = boundary == "dll" ? 0x1FFE : 0x1300;
+        int hint = boundary == "name" ? 0x1FFC : boundary == "hint" ? 0x1FFE : 0x1400;
+        const int iat = 0x1500;
+
+        var data = new byte[2 * sectionSize];
+        void Field(int offset, int value) => WriteU32(data, descriptor - 0x1000 + offset, (uint)value);
+        if (delay)
+        {
+            Field(0, 1);
+            Field(4, library);
+            Field(12, iat);
+            Field(16, lookup);
+        }
+        else
+        {
+            Field(0, lookup);
+            Field(12, library);
+            Field(16, iat);
+        }
+        WriteU32(data, lookup - 0x1000, (uint)hint);
+        var ordinal = data.AsSpan(lookup - 0x1000 + pointerSize, pointerSize);
+        ordinal[0] = 7;
+        ordinal[^1] = 0x80;
+        data.AsSpan(lookup - 0x1000, 2 * pointerSize).CopyTo(data.AsSpan(iat - 0x1000));
+        "alpha.dll\0"u8.CopyTo(data.AsSpan(library - 0x1000));
+        "ExampleName\0"u8.CopyTo(data.AsSpan(hint - 0x1000 + 2));
+
+        const int rawGap = 0x200;
+        byte[] raw = new byte[data.Length + rawGap];
+        data.AsSpan(0, sectionSize).CopyTo(raw);
+        data.AsSpan(sectionSize).CopyTo(raw.AsSpan(sectionSize + rawGap));
+        using var original = SyntheticPe.Create(raw, virtualSize: sectionSize, declaredRawSize: sectionSize,
+            sectionCount: 2, x64: x64);
+        byte[] file = File.ReadAllBytes(original.SourcePath);
+        int second = original.Pe.SectionTableOffset + PeSection.Size;
+        WriteU32(file, second + 8, sectionSize);
+        WriteU32(file, second + 12, boundary == "gap" ? 0x3000U : 0x2000U);
+        WriteU32(file, second + 16, sectionSize);
+        WriteU32(file, second + 20, 0x200 + sectionSize + rawGap);
+        WriteU32(file, second + 36, 0x40000040);
+        WriteU32(file, original.Pe.OptionalHeaderOffset + 56, boundary == "gap" ? 0x4000U : 0x3000U);
+        int directory = original.Pe.OptionalHeaderOffset + (x64 ? 112 : 96)
+            + (int)(delay ? DataDirectoryIndex.DelayImport : DataDirectoryIndex.Import) * 8;
+        WriteU32(file, directory, (uint)descriptor);
+        WriteU32(file, directory + 4, delay ? 64U : 40U);
+        File.WriteAllBytes(original.SourcePath, file);
+        using var image = PeFile.Load(original.SourcePath);
+        var imports = ImportTable.Parse(image);
+        if (boundary == "gap")
+        {
+            Assert.Empty(imports.Functions);
+            return;
+        }
+        Assert.Equal(2, imports.Count);
+        Assert.Equal(new ImportedFunction("alpha.dll", "ExampleName", image.ImageBase + iat), imports.Functions[0]);
+        Assert.Equal("Ordinal_7", imports.ByIatVa[image.ImageBase + iat + (uint)pointerSize].Name);
+    }
+
     [Fact]
     public void DuplicateEndpointsDoNotCrashTrace()
     {

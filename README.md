@@ -209,9 +209,8 @@ to `dist\publish`, then compiles `installer\RipperStudio.iss` with Inno Setup in
 `dist\RipperStudioSetup.exe` (~45 MB). Install Inno Setup first if needed:
 `winget install JRSoftware.InnoSetup`.
 
-The app requests `requireAdministrator` (see `src\RipperStudio.Wpf\app.manifest`), so
-the installer installs per-machine into Program Files and the app prompts for UAC on
-launch. `dist\` is git-ignored.
+The installer writes to Program Files per machine. The app runs with the caller's privileges.
+For a source file that requires elevated read access, start the app with Run as administrator. `dist\` is git-ignored.
 
 
 ## Correctness and operation guarantees

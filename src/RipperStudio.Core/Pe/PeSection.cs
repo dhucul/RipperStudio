@@ -24,8 +24,7 @@ public sealed class PeSection
         SizeOfRawData = pe.ReadU32(headerOffset + 16);
         PointerToRawData = pe.ReadU32(headerOffset + 20);
         Characteristics = (SectionCharacteristics)pe.ReadU32(headerOffset + 36);
-        IsExecutable = Characteristics.HasFlag(SectionCharacteristics.MemExecute)
-                    || Characteristics.HasFlag(SectionCharacteristics.ContainsCode);
+        IsExecutable = Characteristics.HasFlag(SectionCharacteristics.MemExecute);
     }
 
     public int HeaderOffset { get; }

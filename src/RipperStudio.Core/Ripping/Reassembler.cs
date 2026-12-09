@@ -57,11 +57,12 @@ public static class Reassembler
                 $"\"Desktop development with C++\" workload, or set the " +
                 $"{(x64 ? "RIPPER_ML64" : "RIPPER_ML")} environment variable to the assembler's full path.");
 
-        // The .asm is deliberately kept on disk for inspection (surfaced as AsmPath), so nothing
-        // deletes this directory on the way out. Reap older ones first, otherwise every check —
-        // and every re-trace-then-check cycle — leaves a directory in %TEMP% permanently.
-        PruneOldAsmDirs(keep: 5);
-        string dir = Path.Combine(Path.GetTempPath(), "RipperStudio_asm_" + Guid.NewGuid().ToString("N")[..8]);
+        // Keep completed diagnostics in a dedicated directory. Each active check uses its
+        // own directory and becomes eligible for retention only after the child is done.
+        string cache = Path.Combine(Path.GetTempPath(), "RipperStudio", "AssemblyChecks");
+        Directory.CreateDirectory(cache);
+        PruneOldAsmDirs(cache, keep: 5);
+        string dir = Path.Combine(cache, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         string asmPath = Path.Combine(dir, "rip.asm");
         string objPath = Path.Combine(dir, "rip.obj");
@@ -118,11 +119,20 @@ public static class Reassembler
             };
         }
 
+        finally
+        {
+            try
+            {
+                File.Delete(objPath);
+                File.WriteAllText(Path.Combine(dir, "completed"), "");
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
         string combined = outSb.ToString() + errSb.ToString();
         var diags = ParseDiagnostics(combined);
         bool ok = exit == 0 && diags.All(d => d.Severity != AsmSeverity.Error);
-
-        try { if (File.Exists(objPath)) File.Delete(objPath); } catch { /* keep going */ }
 
         return new ReassemblyResult
         {
@@ -133,16 +143,30 @@ public static class Reassembler
 
     /// <summary>Delete all but the newest <paramref name="keep"/> kept-.asm directories left by
     /// previous runs. Best-effort: a directory currently open elsewhere is simply skipped.</summary>
-    private static void PruneOldAsmDirs(int keep)
+    private static void PruneOldAsmDirs(string cache, int keep)
     {
         try
         {
-            foreach (string old in Directory.EnumerateDirectories(Path.GetTempPath(), "RipperStudio_asm_*")
-                         .OrderByDescending(Directory.GetCreationTimeUtc)
-                         .Skip(keep))
-                try { Directory.Delete(old, recursive: true); } catch { /* in use / denied */ }
+            var completed = new DirectoryInfo(cache).EnumerateDirectories()
+                .Where(d => !d.Attributes.HasFlag(FileAttributes.ReparsePoint)
+                    && Guid.TryParseExact(d.Name, "N", out _)
+                    && File.Exists(Path.Combine(d.FullName, "completed")))
+                .OrderByDescending(d => File.GetLastWriteTimeUtc(Path.Combine(d.FullName, "completed")))
+                .Skip(keep);
+            foreach (var directory in completed)
+            {
+                try
+                {
+                    File.Delete(Path.Combine(directory.FullName, "rip.asm"));
+                    File.Delete(Path.Combine(directory.FullName, "completed"));
+                    directory.Delete(recursive: false);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
         }
-        catch { /* temp not enumerable; nothing to prune */ }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     /// <summary>Locate ml64.exe (x64) / ml.exe (x86): env override, then PATH, then the latest VS install.</summary>
