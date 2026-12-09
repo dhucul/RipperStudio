@@ -95,8 +95,8 @@ public sealed class DataReference
     private List<ushort> ReadWideChars(int maxChars, out bool terminated)
     {
         if (maxChars < 0) throw new ArgumentOutOfRangeException(nameof(maxChars));
-        int unitsToRead = checked(maxChars + 1);
-        var bytes = _pe.ReadImageBytes(Va, checked(unitsToRead * 2));
+        int byteLimit = (int)Math.Min(2L * (maxChars + 1L), int.MaxValue);
+        var bytes = _pe.ReadImageBytes(Va, byteLimit);
         var chars = new List<ushort>();
         terminated = false;
         for (int i = 0; i + 1 < bytes.Length; i += 2)
@@ -138,14 +138,14 @@ public sealed class DataReference
     public string ToAsm(string label, DataRefKind kind)
     {
         // Validate before emitting: operand-size overrides must not hide undersized storage.
-        _ = ExportBytes(kind);
+        byte[] validated = ExportBytes(kind);
         return kind switch
         {
             DataRefKind.String => StringToAsm(label, 4096),
             DataRefKind.WideString => WideToAsm(label, 1024),
             DataRefKind.Dword => $"{label,-16} dd 0{ReadDword():X8}h",
             DataRefKind.Qword => $"{label,-16} dq 0{ReadQword():X16}h",
-            DataRefKind.Bytes => $"{label,-16} db {BytesList(ByteCount)}",
+            DataRefKind.Bytes => PackDataLines(label, "db", validated.Select(b => $"0{b:X2}h").ToList()),
             _ => $"{label,-16} dd 0",
         };
     }
@@ -227,16 +227,6 @@ public sealed class DataReference
             sb.Append($"{lbl,-16} dw {string.Join(",", items.Skip(i).Take(perLine))}");
         }
         return sb.ToString();
-    }
-
-    private string BytesList(int count)
-    {
-        if (count <= 0) throw new InvalidDataException("Byte count must be positive.");
-        var b = _pe.ReadImageBytes(Va, count);
-        if (b.Length != count)
-            throw new InvalidDataException(
-                $"Only {b.Length} of {count} requested byte(s) exist at 0x{Va:X}.");
-        return string.Join(",", b.Select(x => $"0{x:X2}h"));
     }
 
     private byte[] ReadComplete(int width)

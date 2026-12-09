@@ -17,6 +17,16 @@ public sealed class RipSymbolResolver : ISymbolResolver
         in Instruction instruction, int operand, int instructionOperand,
         ulong address, int addressSize, out SymbolResult symbol)
     {
+        if (instructionOperand >= 0 && instruction.GetOpKind(instructionOperand) == OpKind.Memory)
+        {
+            bool registerRelative = !instruction.IsIPRelativeMemoryOperand &&
+                (instruction.MemoryBase != Register.None || instruction.MemoryIndex != Register.None);
+            if (registerRelative || InstructionFlow.UsesSegmentBase(instruction))
+            {
+                symbol = default;
+                return false;
+            }
+        }
         if (_names.TryGetValue(address, out var name))
         {
             symbol = new SymbolResult(address, name);

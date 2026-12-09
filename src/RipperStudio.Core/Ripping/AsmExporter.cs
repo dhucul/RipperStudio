@@ -44,7 +44,7 @@ public sealed class AsmExporter
         WriteIncludeLibs(sb, rip);
         WriteExterns(sb, rip);
         WriteData(sb, rip, dataLabels, kinds, slots);
-        WriteCode(sb, rip, formatter, kinds);
+        WriteCode(sb, rip, formatter, kinds, names);
 
         sb.AppendLine();
         // 32-bit ml also records the entry in the COFF obj via `end <label>` (idiomatic, and
@@ -140,17 +140,33 @@ public sealed class AsmExporter
         // plus any endpoint / unfollowed-call / out-of-rip-branch stub the user repointed onto
         // a real import name (tutorial step 7: sub_467AB4 -> wsprintfA). Both would otherwise
         // link as unresolved externals.
-        var referenced = rip.Symbols.Values
-            .Where(s => s.Kind is SymbolKind.Import or SymbolKind.Endpoint
-                                or SymbolKind.UnfollowedCall or SymbolKind.ExternBranch)
-            .Select(s => s.Name)
-            .ToHashSet(StringComparer.Ordinal);
+        var sources = new Dictionary<string, ImportedFunction>(StringComparer.OrdinalIgnoreCase);
+        void Use(string label, ImportedFunction function)
+        {
+            if (sources.TryGetValue(label, out var other) &&
+                (!string.Equals(other.Dll, function.Dll, StringComparison.OrdinalIgnoreCase) ||
+                 !string.Equals(other.Name, function.Name, StringComparison.Ordinal)))
+                throw new InvalidDataException($"External {label} has multiple import identities " +
+                    $"({other.Dll}!{other.Name}, {function.Dll}!{function.Name}). Explicit bindings are required.");
+            sources[label] = function;
+        }
 
-        // Map each referenced import to the .lib that provides it via the SDK dll<->lib name
-        // convention (user32.dll -> user32.lib). That resolves the bulk of system imports;
-        // api-set / unusually-named DLLs may need the line edited, hence "starting point".
-        var libs = _imports.Functions
-            .Where(f => referenced.Contains(f.Symbol))
+        var repoints = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var symbol in rip.Symbols.Values)
+        {
+            if (symbol.Kind == SymbolKind.Import)
+            {
+                Use(symbol.Name, _imports.ByIatVa[symbol.Va]);
+            }
+            else if (symbol.Kind is SymbolKind.Endpoint or SymbolKind.UnfollowedCall or SymbolKind.ExternBranch)
+            {
+                if (rip.Request.SymbolRenames.ContainsKey(symbol.Va)) repoints.Add(symbol.Name);
+            }
+        }
+        foreach (var function in _imports.Functions)
+            if (repoints.Contains(function.Symbol)) Use(function.Symbol, function);
+
+        var libs = sources.Values
             .Select(f => LibName(f.Dll))
             .OfType<string>()
             .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -225,8 +241,10 @@ public sealed class AsmExporter
     }
 
     private void WriteCode(StringBuilder sb, RipResult rip, MasmFormatter formatter,
-        IReadOnlyDictionary<ulong, DataRefKind> kinds)
+        IReadOnlyDictionary<ulong, DataRefKind> kinds, IReadOnlyDictionary<ulong, string> names)
     {
+        var used = new HashSet<string>(names.Values, StringComparer.OrdinalIgnoreCase);
+        used.UnionWith(rip.Symbols.Values.Select(s => s.Name));
         sb.AppendLine(".code");
         // 32-bit flat model assumes fs/gs to ERROR, so fs:/gs: overrides (TEB/PEB access)
         // need this (MASM A2108). ml64 handles the x64 overrides natively and rejects the
@@ -259,7 +277,18 @@ public sealed class AsmExporter
             string text = RipFormatter.FormatInstruction(formatter, insn, rip, output);
             string line = $"        {text,-32} ; {insn.Va:X8}  {insn.HexBytes}";
             if (stringComments.TryGetValue(insn.Va, out var note)) line += "  " + note;
-            sb.AppendLine(line);
+            var instruction = insn.Instruction;
+            if (instruction.IsLoop || instruction.IsLoopcc || instruction.IsJcxShort)
+            {
+                string resume = $"resume_{insn.Va:X}";
+                while (!used.Add(resume)) resume += "_";
+                formatter.FormatMnemonic(instruction, output);
+                sb.AppendLine($"        {output.ToStringAndReset()} @F ; {insn.Va:X8}  {insn.HexBytes}");
+                sb.AppendLine($"        jmp short {resume}");
+                sb.AppendLine($"@@:     jmp {rip.Symbols[instruction.NearBranchTarget].Name}");
+                sb.AppendLine($"{resume}:");
+            }
+            else sb.AppendLine(line);
             if (InstructionFlow.HasFallThrough(insn.Instruction) &&
                 (i + 1 == ordered.Count || ordered[i + 1].Va != insn.Instruction.NextIP))
             {

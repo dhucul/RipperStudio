@@ -22,12 +22,14 @@ public sealed class RipSession : IDisposable
         _engine = new RipEngine(pe, imports);
     }
 
-    public static RipSession Load(string path)
+    public static RipSession Load(string path) => Load(path, default);
+
+    public static RipSession Load(string path, CancellationToken token)
     {
-        var pe = PeFile.Load(path);
+        var pe = PeFile.Load(path, token);
         try
         {
-            var imports = ImportTable.Parse(pe);
+            var imports = ImportTable.Parse(pe, token);
             return new RipSession(path, pe, imports);
         }
         catch

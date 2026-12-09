@@ -78,10 +78,15 @@ public sealed class RipRequestSnapshot
     {
         ArgumentNullException.ThrowIfNull(request);
         StartVa = request.StartVa;
-        Identifier = request.Identifier;
+        Identifier = string.IsNullOrWhiteSpace(request.Identifier) ? "Keygen" : request.Identifier;
+        if (!Enum.IsDefined(request.CallMode))
+            throw new ArgumentOutOfRangeException(nameof(request.CallMode));
         CallMode = request.CallMode;
         MaxInstructions = request.MaxInstructions;
-        Endpoints = Array.AsReadOnly(request.Endpoints.ToArray());
+        var endpoints = request.Endpoints.ToArray();
+        if (Array.IndexOf(endpoints, null) >= 0)
+            throw new ArgumentException("Endpoints cannot contain null.", nameof(request));
+        Endpoints = Array.AsReadOnly(endpoints);
         StopAfter = request.StopAfter.ToFrozenSet();
         FollowedCallSites = request.FollowedCallSites.ToFrozenSet();
         SymbolRenames = request.SymbolRenames.ToFrozenDictionary();

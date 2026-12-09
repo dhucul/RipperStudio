@@ -52,11 +52,15 @@ public sealed class RipResult
         //    instruction does NOT fall through to the next (a terminator, or a VA gap), so
         //    ordinary contiguous paths stay together. The exporter reconnects any remaining
         //    sequential edges, including overlapping instruction streams and excluded exits.
+        var functionStarts = Symbols.Values.Where(s => s.Kind == SymbolKind.Sub)
+            .Select(s => s.Va).ToHashSet();
+        functionStarts.Add(StartVa);
+
         var chainStart = new List<int>();   // first instruction index of each chain
         var chainOf = new int[n];           // chain id per instruction
         for (int i = 0; i < n; i++)
         {
-            if (i == 0 || !FallsThroughTo(instrs[i - 1], instrs[i])) chainStart.Add(i);
+            if (i == 0 || functionStarts.Contains(instrs[i].Va) || !FallsThroughTo(instrs[i - 1], instrs[i])) chainStart.Add(i);
             chainOf[i] = chainStart.Count - 1;
         }
         int chainCount = chainStart.Count;
@@ -65,11 +69,6 @@ public sealed class RipResult
         var indexByVa = new Dictionary<ulong, int>(n);
         for (int i = 0; i < n; i++) indexByVa[instrs[i].Va] = i;
         int ChainAtVa(ulong va) => indexByVa.TryGetValue(va, out int idx) ? chainOf[idx] : -1;
-
-        // Function starts: the entry plus every ripped call target (sub_).
-        var functionStarts = new HashSet<ulong> { StartVa };
-        foreach (var s in Symbols.Values)
-            if (s.Kind == SymbolKind.Sub) functionStarts.Add(s.Va);
 
         // 2. Walk functions in call order (entry first); within each, a flow-following DFS
         //    over chains so the routine reads in execution order and ends at its return.

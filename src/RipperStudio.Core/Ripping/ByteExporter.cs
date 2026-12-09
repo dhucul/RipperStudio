@@ -35,7 +35,7 @@ public static class ByteExporter
                 found = true;
                 break;
             }
-            off = checked(off + insn.Bytes.Length);
+            off = checked(off + insn.Length);
         }
         if (!found)
             throw new InvalidOperationException("The rip does not contain its requested entry instruction.");

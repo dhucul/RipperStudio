@@ -31,8 +31,11 @@ public sealed class PeFile : IDisposable
     /// even if the original file is patched or rebuilt later. The OS deletes the snapshot
     /// when its owning mapping closes; copying uses a bounded buffer, not a full heap copy.
     /// </summary>
-    public static PeFile Load(string path)
+    public static PeFile Load(string path) => Load(path, default);
+
+    public static PeFile Load(string path, CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
         using var source = new FileStream(path, FileMode.Open, FileAccess.Read,
             FileShare.Read | FileShare.Delete);
         long length = source.Length;
@@ -47,7 +50,14 @@ public sealed class PeFile : IDisposable
         MemoryMappedViewAccessor? view = null;
         try
         {
-            source.CopyTo(snapshot);
+            var buffer = new byte[81920];
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                int count = source.Read(buffer);
+                if (count == 0) break;
+                snapshot.Write(buffer, 0, count);
+            }
             snapshot.Flush();
             mmf = MemoryMappedFile.CreateFromFile(snapshot, mapName: null, capacity: 0,
                 MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: false);
@@ -411,6 +421,12 @@ public sealed class PeFile : IDisposable
         long sectionTableEnd = (long)SectionTableOffset + (long)NumberOfSections * PeSection.Size;
         if (sectionTableEnd > _length)
             throw new PeException("Section table is truncated.");
+        if (NumberOfSections > 96)
+            throw new PeException("Section count exceeds the Windows image limit of 96.");
+        if (SizeOfHeaders < sectionTableEnd)
+            throw new PeException("Declared PE headers do not cover the section table.");
+        if (AddressOfEntryPoint > ulong.MaxValue - ImageBase)
+            throw new PeException("Entry point exceeds the address space.");
         if (SizeOfHeaders > _length)
             throw new PeException("Declared PE headers extend beyond the file.");
 

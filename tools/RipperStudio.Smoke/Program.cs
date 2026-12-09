@@ -148,7 +148,7 @@ static int RunReasm(string[] args)
     if (ml64 is null && ml is null)
     {
         Console.WriteLine("No assembler found; skipping self-test (the UI reports this case gracefully).");
-        return 0;
+        return args.Length == 0 ? 0 : 1;
     }
     int failures = 0;
     if (ml64 is not null)
@@ -170,6 +170,7 @@ static int RunReasm(string[] args)
         for (int i = 2; i < args.Length; i++) req.Endpoints.Add(new Endpoint(ParseHex(args[i])));
         var rip = session.Trace(req);
         var r = session.CheckReassembly(rip);
+        if (!r.Success) failures++;
         Console.WriteLine();
         Console.WriteLine($"Real rip of {Path.GetFileName(args[0])} @ 0x{start:X} " +
             $"({session.KindName}, {rip.InstructionCount} instr):");
@@ -397,8 +398,9 @@ static int RunBytesTest(string[] args)
 
     // Parse the 0xXX bytes back out of the array initializer only (between { and };), so the
     // 0x... addresses in the header comments and the #define don't count.
-    int open = carray.IndexOf('{');
-    int close = carray.IndexOf("};", StringComparison.Ordinal);
+    int declaration = carray.IndexOf("\nunsigned char ", StringComparison.Ordinal);
+    int open = declaration < 0 ? -1 : carray.IndexOf('{', declaration);
+    int close = open < 0 ? -1 : carray.IndexOf("};", open, StringComparison.Ordinal);
     string body = open >= 0 && close > open ? carray[(open + 1)..close] : "";
     var parsed = System.Text.RegularExpressions.Regex.Matches(body, "0x([0-9A-Fa-f]{2})")
         .Select(m => Convert.ToByte(m.Groups[1].Value, 16)).ToArray();

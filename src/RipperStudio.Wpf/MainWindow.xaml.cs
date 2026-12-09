@@ -115,8 +115,11 @@ public partial class MainWindow : Window
         _dataFilterTimer?.Start();
     }
 
+    private List<string> _disasmTerms = [];
+
     private void OnDisasmFilterChanged(object sender, TextChangedEventArgs e)
     {
+        _disasmTerms = ParseFilterTerms(((TextBox)sender).Text);
         _disasmFilterTimer?.Stop();
         _disasmFilterTimer?.Start();
     }
@@ -162,11 +165,9 @@ public partial class MainWindow : Window
     /// terms) shows everything.</summary>
     private bool DisasmFilter(object item)
     {
-        string q = DisasmFilterBox?.Text?.Trim() ?? "";
-        if (q.Length == 0) return true;
+        var terms = _disasmTerms;
+        if (terms.Count == 0) return true;
         if (item is not DisasmLine line) return false;
-        var terms = ParseFilterTerms(q);
-        if (terms.Count == 0) return true;   // nothing to filter on (e.g. an empty "")
         bool requireAll = DisasmFilterAndBox?.IsChecked == true;
         // The address is free metadata; line.Text formats the instruction on first touch. Test
         // the VA first so an address-shaped query never forces a format pass over the whole rip.
@@ -370,10 +371,11 @@ public partial class MainWindow : Window
         UpdateOperationControls();
         try
         {
-            var session = await Task.Run(() => RipSession.Load(path));
+            var session = await Task.Run(() => RipSession.Load(path, _closingCts.Token));
             if (_closing) { session.Dispose(); return null; }
             return session;
         }
+        catch (OperationCanceledException) when (_closing) { return null; }
         finally { operation.Dispose(); UpdateOperationControls(); }
     }
 
@@ -1617,12 +1619,12 @@ public partial class MainWindow : Window
             throw new InvalidDataException(
                 $"Could not load the project's source file:\n{project.SourcePath}\n\n{ex.Message}", ex);
         }
-        if (addressMode == AddrMode.Rva && startVa < session.Pe.ImageBase)
+        if (addressMode == AddrMode.Rva && !session.Pe.TryVaToRva(startVa, out _))
         {
             ulong imageBase = session.Pe.ImageBase;
             session.Dispose();
             throw new InvalidDataException(
-                $"Project start VA 0x{startVa:X} is below image base 0x{imageBase:X}.");
+                $"Project start VA 0x{startVa:X} has no 32-bit RVA relative to image base 0x{imageBase:X}.");
         }
         ReplaceSession(session, project.SourcePath);
 

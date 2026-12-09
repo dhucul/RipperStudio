@@ -121,6 +121,8 @@ public sealed class RipEngine
             if (!code.ContainsKey(next))
                 warnings.Add($"Fall-through from 0x{ins.IP:X} to 0x{next:X} leaves the rip; an external jump will be emitted.");
         }
+        foreach (var reference in rawDataRefs)
+            if (code.ContainsKey(reference.Target)) branchTargets.Add(reference.Target);
         var symbols = BuildSymbols(request, instructions, branchTargets, calledSubs,
                                    unfollowedTargets, importHits, endpointHits, endpointVas);
         var dataRefs = BuildDataReferences(rawDataRefs, code, symbols);
@@ -153,6 +155,7 @@ public sealed class RipEngine
 
         switch (instr.FlowControl)
         {
+            case FlowControl.Interrupt when instr.Mnemonic == Mnemonic.Into:
             case FlowControl.Next:
             case FlowControl.IndirectCall: // call [reg]/[import]: returns, so keep going
                 enqueue(fallThrough);
@@ -244,7 +247,7 @@ public sealed class RipEngine
 
     private bool IsImportTransfer(in Instruction ins)
     {
-        if (ins.Op0Kind != OpKind.Memory) return false;
+        if (ins.Op0Kind != OpKind.Memory || InstructionFlow.UsesSegmentBase(ins)) return false;
         if (ins.IsIPRelativeMemoryOperand) return _imports.ByIatVa.ContainsKey(ins.IPRelativeMemoryAddress);
         return ins.MemoryBase == Register.None && ins.MemoryIndex == Register.None &&
             _imports.ByIatVa.ContainsKey(ins.MemoryDisplacement64);
@@ -261,6 +264,7 @@ public sealed class RipEngine
             var kind = instr.GetOpKind(i);
             if (kind == OpKind.Memory)
             {
+                if (InstructionFlow.UsesSegmentBase(instr)) continue;
                 ulong addr;
                 if (instr.IsIPRelativeMemoryOperand)
                     addr = instr.IPRelativeMemoryAddress;

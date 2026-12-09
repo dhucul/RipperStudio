@@ -90,6 +90,7 @@ public static class RipProjectStore
 
     public static void Validate(RipProject project)
     {
+        ArgumentNullException.ThrowIfNull(project);
         if (project.Version != CurrentVersion)
             throw new InvalidDataException(
                 $"Unsupported project version {project.Version}; expected {CurrentVersion}.");

@@ -34,16 +34,19 @@ public sealed class ImportTable
     public static ImportTable Empty { get; } = new([]);
 
     /// <summary>Parse both the standard and the delay-load import directories.</summary>
-    public static ImportTable Parse(PeFile pe)
+    public static ImportTable Parse(PeFile pe) => Parse(pe, default);
+
+    public static ImportTable Parse(PeFile pe, CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
         var result = new List<ImportedFunction>();
-        ParseStandard(pe, result);
-        ParseDelay(pe, result);
+        ParseStandard(pe, result, token);
+        ParseDelay(pe, result, token);
         return new ImportTable(result);
     }
 
     /// <summary>Walk IMAGE_IMPORT_DESCRIPTORs (20 bytes each, zero-terminated).</summary>
-    private static void ParseStandard(PeFile pe, List<ImportedFunction> sink)
+    private static void ParseStandard(PeFile pe, List<ImportedFunction> sink, CancellationToken token)
     {
         var (dirRva, dirSize) = pe.GetDataDirectory(DataDirectoryIndex.Import);
         if (dirRva == 0 || dirSize < 20) return;
@@ -51,6 +54,7 @@ public sealed class ImportTable
         ulong end = (ulong)dirRva + dirSize;
         for (ulong rva = dirRva; rva + 20 <= end; rva += 20)
         {
+            token.ThrowIfCancellationRequested();
             if (!pe.TryReadFileBackedRva(rva, record, record.Length)) break;
             uint originalFirstThunk = BinaryPrimitives.ReadUInt32LittleEndian(record);
             uint nameRva = BinaryPrimitives.ReadUInt32LittleEndian(record.AsSpan(12));
@@ -60,7 +64,7 @@ public sealed class ImportTable
             string dll = nameRva != 0 ? ReadName(pe, nameRva) : "?";
             // Prefer the INT (OriginalFirstThunk) for names; fall back to the IAT.
             uint nameThunkRva = originalFirstThunk != 0 ? originalFirstThunk : firstThunk;
-            ReadThunks(pe, dll, nameThunkRva, firstThunk, sink);
+            ReadThunks(pe, dll, nameThunkRva, firstThunk, sink, token);
         }
     }
 
@@ -69,7 +73,7 @@ public sealed class ImportTable
     /// VAs in the delay IAT are exactly what code calls through, so folding them in
     /// lets indirect <c>call [slot]</c> resolve to the imported name like any other.
     /// </summary>
-    private static void ParseDelay(PeFile pe, List<ImportedFunction> sink)
+    private static void ParseDelay(PeFile pe, List<ImportedFunction> sink, CancellationToken token)
     {
         var (dirRva, dirSize) = pe.GetDataDirectory(DataDirectoryIndex.DelayImport);
         if (dirRva == 0 || dirSize < 32) return;
@@ -77,6 +81,7 @@ public sealed class ImportTable
         ulong end = (ulong)dirRva + dirSize;
         for (ulong rva = dirRva; rva + 32 <= end; rva += 32)
         {
+            token.ThrowIfCancellationRequested();
             if (!pe.TryReadFileBackedRva(rva, record, record.Length)) break;
             uint attributes = BinaryPrimitives.ReadUInt32LittleEndian(record);
             uint nameField = BinaryPrimitives.ReadUInt32LittleEndian(record.AsSpan(4));
@@ -93,7 +98,7 @@ public sealed class ImportTable
                 continue;
 
             string dll = nameRva != 0 ? ReadName(pe, nameRva) : "?";
-            ReadThunks(pe, dll, intRva, iatRva, sink);
+            ReadThunks(pe, dll, intRva, iatRva, sink, token);
         }
     }
 
@@ -115,7 +120,7 @@ public sealed class ImportTable
     /// <see cref="ImportedFunction"/> per entry with its IAT slot VA derived from
     /// <paramref name="iatRva"/>. Shared by the standard and delay parsers.
     /// </summary>
-    private static void ReadThunks(PeFile pe, string dll, uint nameThunkRva, uint iatRva, List<ImportedFunction> sink)
+    private static void ReadThunks(PeFile pe, string dll, uint nameThunkRva, uint iatRva, List<ImportedFunction> sink, CancellationToken token)
     {
         if (nameThunkRva == 0 || iatRva == 0) return;
 
@@ -130,6 +135,7 @@ public sealed class ImportTable
         var buffer = new byte[ptr];
         for (int i = 0; i < maxThunks; i++)
         {
+            token.ThrowIfCancellationRequested();
             ulong displacement = (ulong)i * (uint)ptr;
             if (!pe.TryReadFileBackedRva(nameThunkRva + displacement, buffer, ptr)) break;
             ulong entry = ptr == 8 ? BinaryPrimitives.ReadUInt64LittleEndian(buffer)

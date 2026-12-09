@@ -28,6 +28,9 @@ public static class RoundTripVerifier
 {
     public static RoundTripResult Verify(RipResult rip, int bitness, CancellationToken token = default)
     {
+        token.ThrowIfCancellationRequested();
+        if (rip.InstructionCount == 0)
+            throw new InvalidOperationException("Cannot verify an empty trace.");
         var writer = new ByteListWriter();
         var encoder = Encoder.Create(bitness, writer);
         var mismatches = new List<RoundTripMismatch>();
